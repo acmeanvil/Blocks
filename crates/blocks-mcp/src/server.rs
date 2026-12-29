@@ -210,6 +210,12 @@ impl McpServer {
                     fluid_max_steps: Option<usize>,
                     #[serde(default)]
                     fluid_sequenced: bool,
+                    #[serde(default)]
+                    enable_sbm: bool,
+                    #[serde(default)]
+                    enable_agfem: bool,
+                    #[serde(default)]
+                    refine_hotspots: usize,
                 }
                 let a: Args = serde_json::from_value(args).map_err(|e| {
                     BlocksError::InvalidParameter(format!("invalid blocks_solve args: {e}"))
@@ -219,6 +225,9 @@ impl McpServer {
                     modal_modes: a.modal_modes,
                     fluid_max_steps: a.fluid_max_steps,
                     fluid_sequenced: a.fluid_sequenced,
+                    enable_sbm: a.enable_sbm,
+                    enable_agfem: a.enable_agfem,
+                    refine_hotspots: a.refine_hotspots,
                 };
                 match &mut self.backend {
                     Backend::Local(sess) => to_val(sess.solve(&a.study_id, opts, None)?),
@@ -385,7 +394,10 @@ pub fn tool_definitions() -> Vec<Value> {
                     "voxel_size_m": { "type": "number" },
                     "modal_modes": { "type": "integer", "minimum": 0 },
                     "fluid_max_steps": { "type": "integer", "minimum": 1 },
-                    "fluid_sequenced": { "type": "boolean" }
+                    "fluid_sequenced": { "type": "boolean" },
+                    "enable_sbm": { "type": "boolean", "description": "V2 Shifted Boundary Method (2nd-order curved Dirichlet shift)" },
+                    "enable_agfem": { "type": "boolean", "description": "V2 Cell Aggregation exact cut-cell elasticity" },
+                    "refine_hotspots": { "type": "integer", "minimum": 0, "description": "V2 2-level h->h/2 local patch refinement on top-N hotspots" }
                 }
             }
         }),
@@ -513,6 +525,25 @@ mod tests {
             .unwrap();
         assert_eq!(solve_warm["warm_started"], true);
         let t_warm_ms = solve_warm["estimates"]["solve_time_ms"].as_f64().unwrap();
+
+        // 4b. Verify M5 V2 options (AgFEM + SBM + 2-level local patch refinement) over MCP!
+        let solve_v2 = mcp
+            .call_tool(
+                "blocks_solve",
+                json!({
+                    "study_id": study_id,
+                    "enable_agfem": true,
+                    "enable_sbm": true,
+                    "refine_hotspots": 1
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            solve_v2["confidence"]["estimated_uncertainty"]["method"],
+            "v2_local_patch_refinement_h_over_2"
+        );
+        let vm_v2_mpa = solve_v2["estimates"]["peak_von_mises_pa"].as_f64().unwrap() * 1e-6;
+        assert!(vm_v2_mpa > 200.0 && vm_v2_mpa < 360.0, "vm_v2_mpa={vm_v2_mpa:.1}");
 
         // 5. Probe tip point + top hotspots via MCP
         let probe = mcp

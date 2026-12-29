@@ -26,9 +26,10 @@ use blocks_puzzle::{
     export_puzzle_handoff, load_design_package_mesh, sprint_mesh_to_geometry,
 };
 use blocks_solid::{
-    ModalResult, StructuralProblem, StructuralResult, StructuralSolver, modal::ModalSolver,
+    AgfemStructuralSolver, LocalPatchRefiner, ModalResult, StructuralProblem, StructuralResult,
+    StructuralSolver, modal::ModalSolver,
 };
-use blocks_thermal::{ThermalProblem, ThermalResult, ThermalSolver};
+use blocks_thermal::{SbmThermalSolver, ThermalProblem, ThermalResult, ThermalSolver};
 
 use crate::types::{
     CompareDelta, CompareReport, FieldBuffer, GeometrySourceSpec, LoadGeometryRequest,
@@ -364,7 +365,47 @@ impl Session {
                     BackendPreference::Gpu => gpu_ref,
                     _ => None,
                 };
-                let res = StructuralSolver::solve(&grid, &prob, warm_guess, struct_gpu)?;
+                let mut res = if opts.enable_agfem || opts.enable_sbm {
+                    let sbm_src = opts.enable_sbm.then_some(source.as_ref());
+                    let sbm_passes = if opts.enable_sbm { 2 } else { 0 };
+                    let (r, _ag_stats) =
+                        AgfemStructuralSolver::solve(&grid, &prob, sbm_src, sbm_passes)?;
+                    r
+                } else {
+                    StructuralSolver::solve(&grid, &prob, warm_guess, struct_gpu)?
+                };
+
+                // Optional V2 (M5) 2-level `h -> h/2` Local Patch Refinement on top-N hotspots!
+                if opts.refine_hotspots > 0 && !res.hotspots.is_empty() {
+                    let count = opts.refine_hotspots.min(res.hotspots.len());
+                    let mut refined_peak = res.peak_von_mises_pa;
+                    let mut max_delta_pct = 0.0f32;
+                    for hi in 0..count {
+                        if let Ok(patch) = LocalPatchRefiner::refine_hotspot(
+                            &grid,
+                            source.as_ref(),
+                            &prob,
+                            &res,
+                            hi,
+                            6.0,
+                            struct_gpu,
+                        ) {
+                            refined_peak = refined_peak.max(patch.fine_peak_vm_pa);
+                            max_delta_pct = max_delta_pct.max(patch.stress_delta_pct);
+                            res.hotspots[hi] = patch.refined_hotspot;
+                            res.solve_time_ms += patch.solve_time_ms;
+                        }
+                    }
+                    res.peak_von_mises_pa = refined_peak;
+                    res.min_safety_factor = prob
+                        .yield_strength_pa
+                        .filter(|_| refined_peak > 1.0)
+                        .map(|y| y / refined_peak);
+                    res.confidence.estimated_uncertainty.peak_gradient_pct = Some(max_delta_pct);
+                    res.confidence.estimated_uncertainty.method =
+                        "v2_local_patch_refinement_h_over_2".into();
+                }
+
                 let modal = if opts.modal_modes > 0 {
                     Some(ModalSolver::solve(&grid, &prob, opts.modal_modes, None)?)
                 } else {
@@ -425,7 +466,11 @@ impl Session {
                 };
                 let warm_started = warm_guess.is_some();
 
-                let res = ThermalSolver::solve(&grid, &prob, warm_guess, None, gpu_ref)?;
+                let res = if opts.enable_sbm {
+                    SbmThermalSolver::solve(&grid, &prob, 4, gpu_ref)?
+                } else {
+                    ThermalSolver::solve(&grid, &prob, warm_guess, None, gpu_ref)?
+                };
                 let hotspots = extract_thermal_hotspots(&grid, &res.temperature_k, 5);
                 let estimates = EstimateScalars {
                     mass_kg: solid_mass_kg,

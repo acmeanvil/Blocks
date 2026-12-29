@@ -6,6 +6,8 @@ pub mod gmg;
 pub mod gpu;
 pub mod model;
 pub mod operator;
+pub mod sbm;
 
 pub use gmg::{ThermalResult, ThermalSolver};
 pub use model::{ThermalBc, ThermalProblem};
+pub use sbm::SbmThermalSolver;

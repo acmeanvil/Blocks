@@ -810,6 +810,22 @@ impl SolidHierarchy {
         })
     }
 
+    /// Rebuild coarse GMG levels & Cholesky factorization after modifying fine-level constraints
+    /// (used by V2 `LocalPatchRefiner` when pinning interior-cut patch perimeter DOFs).
+    pub fn rebuild_coarse_levels(&mut self, problem: &StructuralProblem) {
+        self.levels.truncate(1);
+        self.levels[0].prolong_from_coarse.clear();
+        self.levels[0].compute_block_diag_inv();
+        while self.levels.len() < 5 && self.levels.last().unwrap().num_nodes * 3 > 1200 {
+            let last = self.levels.last_mut().unwrap();
+            match SolidGmgLevel::build_coarse_from(last, problem) {
+                Some(coarse) => self.levels.push(coarse),
+                None => break,
+            }
+        }
+        self.coarse_chol = self.levels.last().unwrap().build_coarse_cholesky();
+    }
+
     /// Recursive symmetric GMG V-cycle (`z = M^-1 * r`) starting at `lv`.
     pub fn v_cycle(&self, lv: usize, r: &[f32]) -> Vec<f32> {
         let level = &self.levels[lv];

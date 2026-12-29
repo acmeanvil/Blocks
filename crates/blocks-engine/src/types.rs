@@ -108,6 +108,15 @@ pub struct SolveOptions {
     /// Use coarse-to-fine `2h -> h` grid sequencing for fluid solves.
     #[serde(default)]
     pub fluid_sequenced: bool,
+    /// V2 (M5): Enable Shifted Boundary Method (SBM) 2nd-order curved Dirichlet boundary shift.
+    #[serde(default)]
+    pub enable_sbm: bool,
+    /// V2 (M5): Enable Cell Aggregation (AgFEM) exact cut-cell elasticity (`E^T K_exact E`).
+    #[serde(default)]
+    pub enable_agfem: bool,
+    /// V2 (M5): Automatically run 2-level `h -> h/2` local patch refinement on the top-N hotspots (`0` = off).
+    #[serde(default)]
+    pub refine_hotspots: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -8,11 +8,9 @@ description = "Track A (M2-A): Statically condensed Incompatible-Modes Q1 (C3D8I
 
 [dependencies]
 blocks-core.workspace = true
+blocks-geometry.workspace = true
 blocks-gpu.workspace = true
 blocks-grid.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
 wgpu.workspace = true
-
-[dev-dependencies]
-blocks-geometry.workspace = true
