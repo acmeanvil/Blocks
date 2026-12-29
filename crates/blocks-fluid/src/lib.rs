@@ -6,6 +6,8 @@ pub mod d3q19;
 pub mod gpu;
 pub mod model;
 pub mod solver;
+pub mod streaming;
 
-pub use model::{FluidBc, FluidProblem, LbmConfig};
+pub use model::{DomainFace, FluidBc, FluidProblem, LbmConfig};
 pub use solver::{FluidResult, LbmSolver};
+pub use streaming::{FluidFrame, compute_momentum_exchange_force, solve_sequenced};

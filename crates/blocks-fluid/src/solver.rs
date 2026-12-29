@@ -1,6 +1,7 @@
 //! D3Q19 LBM fluid solver (CPU Rayon + `wgpu` Metal/Vulkan/DX12) with exact SDF Bouzidi
 //! curved-wall distances, TRT (`Lambda = 3/16`), Smagorinsky LES, and ConfidenceReport checks.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use blocks_core::{
@@ -15,6 +16,7 @@ use rayon::prelude::*;
 use crate::d3q19::{CX, CY, CZ, OPP, Q, W, eq_shifted};
 use crate::gpu::{LbmGpuParams, LbmGpuState};
 use crate::model::{DomainFace, FluidBc, FluidProblem};
+use crate::streaming::{FluidFrame, compute_momentum_exchange_force};
 
 pub const NODE_SOLID: u32 = 0;
 pub const NODE_FLUID: u32 = 1;
@@ -36,6 +38,8 @@ pub struct FluidResult {
     pub is_fluid: Vec<bool>,
     pub max_velocity_m_s: f64,
     pub max_mach: f64,
+    /// Hydrodynamic force `[Fx, Fy, Fz]` [N] acting on immersed solid bodies via Momentum Exchange.
+    pub drag_force_n: [f64; 3],
     pub steps_executed: usize,
     pub solve_time_ms: f64,
     /// Throughput in MLUPS (Million Lattice Updates Per Second).
@@ -59,6 +63,31 @@ impl LbmSolver {
         initial_populations: Option<&[f32]>,
         gpu: Option<&WgpuBackend>,
     ) -> Result<FluidResult> {
+        Self::solve_streaming(
+            grid,
+            source,
+            problem,
+            initial_populations,
+            gpu,
+            None,
+            &mut |_| {},
+        )
+    }
+
+    /// Run D3Q19 LBM with progressive `FluidFrame` callbacks every `check_interval` steps and
+    /// cooperative `AtomicBool` cancellation (for live viewport streaming & instant preemption).
+    pub fn solve_streaming<F>(
+        grid: &BrickGrid,
+        source: &dyn GeometrySource,
+        problem: &FluidProblem,
+        initial_populations: Option<&[f32]>,
+        gpu: Option<&WgpuBackend>,
+        cancel: Option<&AtomicBool>,
+        on_frame: &mut F,
+    ) -> Result<FluidResult>
+    where
+        F: FnMut(&FluidFrame),
+    {
         let t0 = Instant::now();
         let n_bricks = grid.num_bricks();
         let n_vox = grid.total_voxel_slots();
@@ -143,10 +172,29 @@ impl LbmSolver {
             compute_bouzidi_wall_q(grid, source, &adj, &node_type, &mut wall_q);
         }
 
-        // Initialize shifted populations (zero = equilibrium at rest, or warm-started!).
+        let inlet_u = vel_inlet_face.map_or([0.0; 3], |(_, u)| u);
+        let outlet_drho = pres_outlet_face.map_or(0.0, |(_, d)| d);
+
+        // Initialize shifted populations: warm-start if provided, else free-stream equilibrium
+        // matching `inlet_u` (eliminates stagnant start-up transient in external/duct flows!).
         let mut f_src = match initial_populations {
             Some(init) if init.len() == Q * n_vox => init.to_vec(),
-            _ => vec![0.0f32; Q * n_vox],
+            _ => {
+                let mut f = vec![0.0f32; Q * n_vox];
+                if vel_inlet_face.is_some() {
+                    let eq_init: [f32; Q] = std::array::from_fn(|q| eq_shifted(q, outlet_drho, inlet_u));
+                    for q in 0..Q {
+                        let plane = &mut f[q * n_vox..(q + 1) * n_vox];
+                        let val = eq_init[q];
+                        for (i, dst) in plane.iter_mut().enumerate() {
+                            if node_type[i] != NODE_SOLID {
+                                *dst = val;
+                            }
+                        }
+                    }
+                }
+                f
+            }
         };
 
         let force_lat = [
@@ -154,8 +202,6 @@ impl LbmSolver {
             (problem.body_accel_m_s2[1] / scales.accel_scale) as f32,
             (problem.body_accel_m_s2[2] / scales.accel_scale) as f32,
         ];
-        let inlet_u = vel_inlet_face.map_or([0.0; 3], |(_, u)| u);
-        let outlet_drho = pres_outlet_face.map_or(0.0, |(_, d)| d);
         let periodic_mask =
             (periodic[0] as u32) | ((periodic[1] as u32) << 1) | ((periodic[2] as u32) << 2);
 
@@ -196,15 +242,27 @@ impl LbmSolver {
             );
             let mut latest_macro = Vec::new();
             while steps_done < max_steps {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
                 let batch = check_every.min(max_steps - steps_done);
                 state.step_batch(batch);
                 steps_done += batch;
                 latest_macro = state.readback_macro()?;
                 let rms_u = rms_velocity(&latest_macro, &node_type);
-                if steps_done > check_every
+                let max_u_now = max_velocity_lat(&latest_macro, &node_type) * scales.u_scale;
+                let is_steady = steps_done > check_every
                     && rms_u > 1e-12
-                    && ((rms_u - prev_rms_u).abs() / rms_u) < problem.config.steady_tolerance
-                {
+                    && ((rms_u - prev_rms_u).abs() / rms_u) < problem.config.steady_tolerance;
+                on_frame(&FluidFrame {
+                    step: steps_done,
+                    max_velocity_m_s: max_u_now,
+                    rms_u_lat: rms_u,
+                    drag_force_n: [0.0; 3],
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                    converged: is_steady,
+                });
+                if is_steady {
                     converged = true;
                     break;
                 }
@@ -216,6 +274,9 @@ impl LbmSolver {
             let mut f_dst = vec![0.0f32; Q * n_vox];
             let mut macro_buf = vec![[0.0f32; 4]; n_vox];
             while steps_done < max_steps {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
                 let batch = check_every.min(max_steps - steps_done);
                 for _ in 0..batch {
                     cpu_lbm_step(
@@ -233,10 +294,19 @@ impl LbmSolver {
                 }
                 steps_done += batch;
                 let rms_u = rms_velocity(&macro_buf, &node_type);
-                if steps_done > check_every
+                let max_u_now = max_velocity_lat(&macro_buf, &node_type) * scales.u_scale;
+                let is_steady = steps_done > check_every
                     && rms_u > 1e-12
-                    && ((rms_u - prev_rms_u).abs() / rms_u) < problem.config.steady_tolerance
-                {
+                    && ((rms_u - prev_rms_u).abs() / rms_u) < problem.config.steady_tolerance;
+                on_frame(&FluidFrame {
+                    step: steps_done,
+                    max_velocity_m_s: max_u_now,
+                    rms_u_lat: rms_u,
+                    drag_force_n: [0.0; 3],
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                    converged: is_steady,
+                });
+                if is_steady {
                     converged = true;
                     break;
                 }
@@ -244,6 +314,17 @@ impl LbmSolver {
             }
             (macro_buf, f_src)
         };
+
+        // Compute exact hydrodynamic force via Momentum Exchange Method over Bouzidi wall links!
+        let drag_force_n = compute_momentum_exchange_force(
+            grid,
+            &adj,
+            &node_type,
+            &wall_q,
+            &final_pops,
+            &scales,
+            problem.density_kg_m3,
+        );
 
         // Convert macroscopic fields to physical SI units + check Mach number & stability!
         let mut velocity_m_s = vec![[0.0f32; 3]; n_vox];
@@ -333,6 +414,7 @@ impl LbmSolver {
             is_fluid,
             max_velocity_m_s,
             max_mach,
+            drag_force_n,
             steps_executed: steps_done,
             solve_time_ms: elapsed_s * 1e3,
             mlups,
@@ -612,12 +694,19 @@ fn cpu_lbm_step(
                     ux = params.inlet_ux;
                     uy = params.inlet_uy;
                     uz = params.inlet_uz;
+                    let sum_0 = f[0] + f[3] + f[4] + f[5] + f[6] + f[15] + f[16] + f[17] + f[18];
+                    let sum_m = f[2] + f[8] + f[10] + f[12] + f[14];
+                    drho = (sum_0 + 2.0 * sum_m + ux) / (1.0 - ux).max(0.1);
+                    rho = (1.0 + drho).max(0.1);
                     for q in 0..Q {
                         f[q] = eq_shifted(q, drho, [ux, uy, uz]);
                     }
                 } else if nt == NODE_PRES_OUTLET {
                     drho = params.outlet_drho;
-                    rho = 1.0 + drho;
+                    rho = (1.0 + drho).max(0.1);
+                    let sum_0 = f[0] + f[3] + f[4] + f[5] + f[6] + f[15] + f[16] + f[17] + f[18];
+                    let sum_p = f[1] + f[7] + f[9] + f[11] + f[13];
+                    ux = (sum_0 + 2.0 * sum_p - drho) / rho;
                     for q in 0..Q {
                         f[q] = eq_shifted(q, drho, [ux, uy, uz]);
                     }
@@ -628,22 +717,23 @@ fn cpu_lbm_step(
                     feq[q] = eq_shifted(q, drho, [ux, uy, uz]);
                 }
 
+                let (mut pxx, mut pyy, mut pzz) = (0.0f32, 0.0f32, 0.0f32);
+                let (mut pxy, mut pxz, mut pyz) = (0.0f32, 0.0f32, 0.0f32);
+                for pair in 0..9 {
+                    let p = pair * 2 + 1;
+                    let m = p + 1;
+                    let neq_sym = (f[p] + f[m]) - (feq[p] + feq[m]);
+                    let (cx, cy, cz) = (CX[p] as f32, CY[p] as f32, CZ[p] as f32);
+                    pxx += neq_sym * cx * cx;
+                    pyy += neq_sym * cy * cy;
+                    pzz += neq_sym * cz * cz;
+                    pxy += neq_sym * cx * cy;
+                    pxz += neq_sym * cx * cz;
+                    pyz += neq_sym * cy * cz;
+                }
+
                 let mut tau_eff = params.tau_plus;
                 if params.smag_cs2 > 0.0 {
-                    let (mut pxx, mut pyy, mut pzz) = (0.0f32, 0.0f32, 0.0f32);
-                    let (mut pxy, mut pxz, mut pyz) = (0.0f32, 0.0f32, 0.0f32);
-                    for pair in 0..9 {
-                        let p = pair * 2 + 1;
-                        let m = p + 1;
-                        let neq_sym = (f[p] + f[m]) - (feq[p] + feq[m]);
-                        let (cx, cy, cz) = (CX[p] as f32, CY[p] as f32, CZ[p] as f32);
-                        pxx += neq_sym * cx * cx;
-                        pyy += neq_sym * cy * cy;
-                        pzz += neq_sym * cz * cz;
-                        pxy += neq_sym * cx * cy;
-                        pxz += neq_sym * cx * cz;
-                        pyz += neq_sym * cy * cz;
-                    }
                     let pi_norm = (pxx * pxx
                         + pyy * pyy
                         + pzz * pzz
@@ -657,13 +747,23 @@ fn cpu_lbm_step(
                 }
 
                 let omega_p = 1.0 / tau_eff;
-                let tau_m = 0.1875 / (tau_eff - 0.5).max(1e-4) + 0.5;
+                let mut tau_m = 0.1875 / (tau_eff - 0.5).max(1e-4) + 0.5;
+                if params.smag_cs2 > 0.0 {
+                    tau_m = tau_m.min(1.0);
+                }
                 let omega_m = 1.0 / tau_m;
+                let trace_pi = pxx + pyy + pzz;
+                let bulk_corr = if params.smag_cs2 > 0.0 {
+                    (omega_p - 1.0) * trace_pi * 0.5
+                } else {
+                    0.0
+                };
                 let guo_p = 1.0 - 0.5 * omega_p;
                 let guo_m = 1.0 - 0.5 * omega_m;
 
                 let uf = ux * params.force_x + uy * params.force_y + uz * params.force_z;
-                local_f_dst[k] = f[0] - omega_p * (f[0] - feq[0]) + guo_p * W[0] * (-3.0 * uf);
+                local_f_dst[k] = f[0] - omega_p * (f[0] - feq[0]) - bulk_corr * (3.0 * W[0])
+                    + guo_p * W[0] * (-3.0 * uf);
 
                 for pair in 0..9 {
                     let p = pair * 2 + 1;
@@ -672,16 +772,18 @@ fn cpu_lbm_step(
                     let fm_neq = 0.5 * ((f[p] - f[m]) - (feq[p] - feq[m]));
 
                     let (cx, cy, cz) = (CX[p] as f32, CY[p] as f32, CZ[p] as f32);
+                    let c2 = cx * cx + cy * cy + cz * cz;
                     let cu = cx * ux + cy * uy + cz * uz;
                     let cf = cx * params.force_x + cy * params.force_y + cz * params.force_z;
 
+                    let b_iso = bulk_corr * W[p] * (3.0 * c2 - 3.0);
                     let g_sym = guo_p * W[p] * (9.0 * cu * cf - 3.0 * uf);
                     let g_anti = guo_m * W[p] * (3.0 * cf);
 
                     local_f_dst[p * BRICK_VOL + k] =
-                        f[p] - omega_p * fp_neq - omega_m * fm_neq + g_sym + g_anti;
+                        f[p] - omega_p * fp_neq - omega_m * fm_neq + b_iso + g_sym + g_anti;
                     local_f_dst[m * BRICK_VOL + k] =
-                        f[m] - omega_p * fp_neq + omega_m * fm_neq + g_sym - g_anti;
+                        f[m] - omega_p * fp_neq + omega_m * fm_neq + b_iso + g_sym - g_anti;
                 }
                 local_macro[k] = [ux, uy, uz, drho];
             }
@@ -698,6 +800,17 @@ fn cpu_lbm_step(
             f_dst[dst_off..dst_off + BRICK_VOL].copy_from_slice(&lf[src_off..src_off + BRICK_VOL]);
         }
     }
+}
+
+fn max_velocity_lat(macro_lat: &[[f32; 4]], node_type: &[u32]) -> f64 {
+    let mut max_sq = 0.0f64;
+    for (i, m) in macro_lat.iter().enumerate() {
+        if node_type[i] != NODE_SOLID {
+            let sq = (m[0] as f64).powi(2) + (m[1] as f64).powi(2) + (m[2] as f64).powi(2);
+            max_sq = max_sq.max(sq);
+        }
+    }
+    max_sq.sqrt()
 }
 
 fn rms_velocity(macro_lat: &[[f32; 4]], node_type: &[u32]) -> f64 {
@@ -893,5 +1006,96 @@ mod tests {
             );
             assert!(diff < 1e-4, "LBM GPU vs CPU mismatch {diff}");
         }
+    }
+
+    #[test]
+    fn m2b_benchmark_sphere_drag_re100_grid_sequenced_and_streaming() {
+        // 3D external flow past a sphere of diameter D = 16 mm (R = 8 mm) at Re = 100 in water:
+        // Schiller-Naumann empirical drag correlation: C_d(100) = (24/100)*(1 + 0.15*100^0.687) = 1.09
+        // Uses coarse-to-fine grid sequencing (2h = 2mm -> h = 1mm, D = 16 voxels), Bouzidi SDF wall,
+        // Smagorinsky LES, progressive FluidFrame streaming, and Momentum Exchange C_d on Metal GPU!
+        let radius = 0.008f64;
+        let diameter = 2.0 * radius;
+        let mat = Material::water_20c();
+        let rho = mat.density_kg_m3;
+        let nu = mat.kinematic_viscosity_m2_s().unwrap();
+        let re = 100.0f64;
+        let u_inf = re * nu / diameter; // ≈ 0.00627 m/s
+        let cd_exact = (24.0 / re) * (1.0 + 0.15 * re.powf(0.687)); // ≈ 1.09
+
+        let sphere = blocks_geometry::SphereSdf::new([0.032, 0.0, 0.0], radius as f32);
+        // Domain: 96 x 64 x 64 mm (6D long x 4D wide x 4D tall, periodic Y/Z free-stream)
+        let domain = Aabb::new([0.0, -0.032, -0.032], [0.096, 0.032, 0.032]);
+        let fine_h = 0.001f32; // 1 mm -> 96 x 64 x 64 = 393k voxels!
+
+        let mut cfg = LbmConfig::for_characteristic_velocity(nu, fine_h as f64, u_inf, 0.09);
+        cfg.smagorinsky_cs = 0.12;
+        cfg.max_steps = 1800;
+        cfg.check_interval = 450;
+        cfg.steady_tolerance = 1e-4;
+        cfg.bouzidi_curved_walls = true;
+
+        let prob = FluidProblem::new(
+            &mat,
+            vec![
+                FluidBc::VelocityInlet {
+                    face: DomainFace::XMin,
+                    velocity_m_s: [u_inf as f32, 0.0, 0.0],
+                },
+                FluidBc::PressureOutlet {
+                    face: DomainFace::XMax,
+                    pressure_pa: 0.0,
+                },
+                FluidBc::Periodic { axis: 1 },
+                FluidBc::Periodic { axis: 2 },
+            ],
+            cfg,
+        )
+        .unwrap();
+
+        let gpu = WgpuBackend::new().ok();
+        let mut frames_seen = 0usize;
+        let (_fine_grid, res) = crate::streaming::solve_sequenced(
+            domain,
+            fine_h,
+            &sphere,
+            &prob,
+            400, // fast 2h coarse washout!
+            gpu.as_ref(),
+            None,
+            |frame| {
+                frames_seen += 1;
+                eprintln!(
+                    "  [stream] step={} max_u={:.5} m/s rms={:.5} elapsed={:.0} ms",
+                    frame.step, frame.max_velocity_m_s, frame.rms_u_lat, frame.elapsed_ms
+                );
+            },
+        )
+        .unwrap();
+
+        let area_ref = std::f64::consts::PI * radius * radius;
+
+        let f_drag = res.drag_force_n[0];
+        let cd_num = 2.0 * f_drag / (rho * u_inf * u_inf * area_ref);
+        let cd_err = (cd_num - cd_exact).abs() / cd_exact;
+
+        eprintln!(
+            "M2-B Sphere Drag Re=100 ({}): F_x={:.4e} N, C_d={:.3} (Schiller-Naumann {:.3}, err {:.1}%), frames={}, Ma={:.4}, fine_time={:.1} ms, {:.1} MLUPS",
+            gpu.as_ref().map_or("CPU", |g| g.name()),
+            f_drag,
+            cd_num,
+            cd_exact,
+            cd_err * 100.0,
+            frames_seen,
+            res.max_mach,
+            res.solve_time_ms,
+            res.mlups
+        );
+        assert!(frames_seen >= 2, "expected progressive streaming callbacks");
+        assert!(
+            cd_err < 0.25,
+            "Sphere C_d={cd_num:.3} vs {cd_exact:.3} (err {:.1}%)",
+            cd_err * 100.0
+        );
     }
 }

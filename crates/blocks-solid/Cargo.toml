@@ -1,0 +1,18 @@
+[package]
+name = "blocks-solid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Track A (M2-A): Statically condensed Incompatible-Modes Q1 (C3D8I) matrix-free Structural GMG, SPR stress recovery, and LOBPCG modal preview"
+
+[dependencies]
+blocks-core.workspace = true
+blocks-gpu.workspace = true
+blocks-grid.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+blocks-geometry.workspace = true

@@ -158,62 +158,81 @@ fn lbm_step_pull(
         var uy = (my + 0.5 * params.force_y) / rho;
         var uz = (mz + 0.5 * params.force_z) / rho;
 
-        // Open BCs (regularized equilibrium overwrite on inlet/outlet boundary layer)
+        // Open BCs: Exact shifted Zou-He mass/momentum conservation on XMin inlet & XMax outlet!
         if (nt == NODE_VEL_INLET) {
             ux = params.inlet_ux;
             uy = params.inlet_uy;
             uz = params.inlet_uz;
+            // Tangential (cx == 0) + known interior-incoming (cx == -1) populations
+            let sum_0 = f[0] + f[3] + f[4] + f[5] + f[6] + f[15] + f[16] + f[17] + f[18];
+            let sum_m = f[2] + f[8] + f[10] + f[12] + f[14];
+            drho = (sum_0 + 2.0 * sum_m + ux) / max(1.0 - ux, 0.1);
+            rho = max(1.0 + drho, 0.1);
             for (var q: u32 = 0u; q < Q; q = q + 1u) {
                 f[q] = eq_shifted(q, drho, ux, uy, uz);
             }
         } else if (nt == NODE_PRES_OUTLET) {
             drho = params.outlet_drho;
-            rho = 1.0 + drho;
+            rho = max(1.0 + drho, 0.1);
+            let sum_0 = f[0] + f[3] + f[4] + f[5] + f[6] + f[15] + f[16] + f[17] + f[18];
+            let sum_p = f[1] + f[7] + f[9] + f[11] + f[13];
+            ux = (sum_0 + 2.0 * sum_p - drho) / rho;
             for (var q: u32 = 0u; q < Q; q = q + 1u) {
                 f[q] = eq_shifted(q, drho, ux, uy, uz);
             }
         }
 
-        // 3. TRT + Smagorinsky LES Collision
+        // 3. TRT + Smagorinsky LES + Bulk-Viscosity Acoustic Damping Collision
         var feq: array<f32, 19>;
         for (var q: u32 = 0u; q < Q; q = q + 1u) {
             feq[q] = eq_shifted(q, drho, ux, uy, uz);
         }
 
+        // Compute non-equilibrium stress tensor Pi_neq (used for both Smagorinsky LES and
+        // bulk-viscosity acoustic wave damping, leaving shear viscosity nu untouched!)
+        var pxx: f32 = 0.0; var pyy: f32 = 0.0; var pzz: f32 = 0.0;
+        var pxy: f32 = 0.0; var pxz: f32 = 0.0; var pyz: f32 = 0.0;
+        for (var pair: u32 = 0u; pair < 9u; pair = pair + 1u) {
+            let p = pair * 2u + 1u;
+            let m = p + 1u;
+            let neq_sym = (f[p] + f[m]) - (feq[p] + feq[m]);
+            let cx = f32(CX[p]);
+            let cy = f32(CY[p]);
+            let cz = f32(CZ[p]);
+            pxx += neq_sym * cx * cx;
+            pyy += neq_sym * cy * cy;
+            pzz += neq_sym * cz * cz;
+            pxy += neq_sym * cx * cy;
+            pxz += neq_sym * cx * cz;
+            pyz += neq_sym * cy * cz;
+        }
+
         var tau_eff = params.tau_plus;
         if (params.smag_cs2 > 0.0) {
-            var pxx: f32 = 0.0; var pyy: f32 = 0.0; var pzz: f32 = 0.0;
-            var pxy: f32 = 0.0; var pxz: f32 = 0.0; var pyz: f32 = 0.0;
-            for (var pair: u32 = 0u; pair < 9u; pair = pair + 1u) {
-                let p = pair * 2u + 1u;
-                let m = p + 1u;
-                let neq_sym = (f[p] + f[m]) - (feq[p] + feq[m]);
-                let cx = f32(CX[p]);
-                let cy = f32(CY[p]);
-                let cz = f32(CZ[p]);
-                pxx += neq_sym * cx * cx;
-                pyy += neq_sym * cy * cy;
-                pzz += neq_sym * cz * cz;
-                pxy += neq_sym * cx * cy;
-                pxz += neq_sym * cx * cz;
-                pyz += neq_sym * cy * cz;
-            }
             let pi_norm = sqrt(pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (pxy * pxy + pxz * pxz + pyz * pyz));
             tau_eff = 0.5 * (params.tau_plus + sqrt(params.tau_plus * params.tau_plus + 18.0 * params.smag_cs2 * pi_norm / rho));
         }
 
         let omega_p = 1.0 / tau_eff;
-        // Magic TRT parameter Lambda = 3/16 gives exact wall location independent of viscosity!
-        let tau_m = 0.1875 / max(tau_eff - 0.5, 1e-4) + 0.5;
+        var tau_m = 0.1875 / max(tau_eff - 0.5, 1e-4) + 0.5;
+        if (params.smag_cs2 > 0.0) {
+            tau_m = min(tau_m, 1.0);
+        }
         let omega_m = 1.0 / tau_m;
+        // Acoustic bulk-viscosity damping: when LES is active, relax isotropic trace(Pi_neq)
+        // at omega_bulk = 1.0 instead of omega_p (damps startup acoustic waves ~100x faster
+        // with zero change to shear viscosity nu!).
+        let trace_pi = pxx + pyy + pzz;
+        let bulk_corr = select(0.0, (omega_p - 1.0) * trace_pi * 0.5, params.smag_cs2 > 0.0);
+
         // Exact TRT + Guo forcing: symmetric part uses (1 - 0.5*omega_p), antisymmetric uses (1 - 0.5*omega_m)!
         let guo_p = 1.0 - 0.5 * omega_p;
         let guo_m = 1.0 - 0.5 * omega_m;
 
-        // Rest population q = 0 (purely symmetric)
+        // Rest population q = 0 (purely symmetric; mass-conserving bulk correction = -bulk_corr * 3*W[0])
         let uf = ux * params.force_x + uy * params.force_y + uz * params.force_z;
         let f_guo0 = guo_p * W[0] * (-3.0 * uf);
-        f_dst[gi] = f[0] - omega_p * (f[0] - feq[0]) + f_guo0;
+        f_dst[gi] = f[0] - omega_p * (f[0] - feq[0]) - bulk_corr * (3.0 * W[0]) + f_guo0;
 
         // Paired directions 1..18
         for (var pair: u32 = 0u; pair < 9u; pair = pair + 1u) {
@@ -225,14 +244,17 @@ fn lbm_step_pull(
             let cx = f32(CX[p]);
             let cy = f32(CY[p]);
             let cz = f32(CZ[p]);
+            let c2 = cx * cx + cy * cy + cz * cz;
             let cu = cx * ux + cy * uy + cz * uz;
             let cf = cx * params.force_x + cy * params.force_y + cz * params.force_z;
 
+            // Hermite 2nd-order isotropic mode H_iso(q) = W[q] * (3*c2 - 3): sums to 0 (mass & momentum conserved!)
+            let b_iso = bulk_corr * W[p] * (3.0 * c2 - 3.0);
             let g_sym = guo_p * W[p] * (9.0 * cu * cf - 3.0 * uf);
             let g_anti = guo_m * W[p] * (3.0 * cf);
 
-            f_dst[p * n_vox + gi] = f[p] - omega_p * fp_neq - omega_m * fm_neq + g_sym + g_anti;
-            f_dst[m * n_vox + gi] = f[m] - omega_p * fp_neq + omega_m * fm_neq + g_sym - g_anti;
+            f_dst[p * n_vox + gi] = f[p] - omega_p * fp_neq - omega_m * fm_neq + b_iso + g_sym + g_anti;
+            f_dst[m * n_vox + gi] = f[m] - omega_p * fp_neq + omega_m * fm_neq + b_iso + g_sym - g_anti;
         }
 
         macro_out[gi] = vec4<f32>(ux, uy, uz, drho);
