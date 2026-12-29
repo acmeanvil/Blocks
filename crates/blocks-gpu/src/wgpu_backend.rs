@@ -43,6 +43,18 @@ impl WgpuBackend {
         pollster::block_on(Self::new_async())
     }
 
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn readback_f32_buffer(&self, src: &wgpu::Buffer, count: usize) -> Result<Vec<f32>> {
+        self.readback_f32(src, count)
+    }
+
     async fn new_async() -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let adapter = instance

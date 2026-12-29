@@ -1,0 +1,18 @@
+[package]
+name = "blocks-thermal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Track A (M1-A): Matrix-free Thermal GMG solver with exact SDF surface-area Robin/flux/Dirichlet BCs on wgpu and CPU"
+
+[dependencies]
+blocks-core.workspace = true
+blocks-gpu.workspace = true
+blocks-grid.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+blocks-geometry.workspace = true

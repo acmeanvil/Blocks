@@ -5,6 +5,8 @@ members = [
     "crates/blocks-geometry",
     "crates/blocks-grid",
     "crates/blocks-gpu",
+    "crates/blocks-thermal",
+    "crates/blocks-fluid",
 ]
 
 [workspace.package]
@@ -17,6 +19,7 @@ repository = "https://github.com/acmeanvil/Blocks"
 blocks-core = { path = "crates/blocks-core" }
 blocks-geometry = { path = "crates/blocks-geometry" }
 blocks-grid = { path = "crates/blocks-grid" }
+blocks-gpu = { path = "crates/blocks-gpu" }
 
 bytemuck = { version = "1.22", features = ["derive"] }
 fidget = { version = "0.5.1", default-features = false, features = ["jit", "rhai", "shapes"] }
