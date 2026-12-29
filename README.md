@@ -10,7 +10,13 @@ The survey focuses on a unified voxel-native engineering architecture:
 
 ---
 
-## Survey Documents
+## Documentation
+
+### Architecture Specification
+- **[06 — Blocks Architecture Specification](docs/06-architecture-specification.md)**
+  Full design for the near-instant (**50 ms – 2 s**, **±20% accuracy**) inline engineering engine co-developed with **Sprint** (user-driven, AI-aided explicit B-Rep CAD) and **Clay** (AI-driven implicit/explicit CAD): `blocks-engine` library core + `blocksd` daemon (`mmap` shm + HTTP/IPC + MCP), dual `GeometrySource` (Fidget SDF + Sprint `face_pick_id` / STL / 3MF / STEP), shared `8³` brick-sparse `wgpu`/CPU backbone, parallel Track A (Condensed-Q1 `C3D8I` Structural & Thermal GMG) and Track B (D3Q19 Streaming LBM & CHT), `ConfidenceReport`, and the zero-reentry **Puzzle ADR 0101** handoff contract.
+
+### Open-Source Landscape Survey Documents
 
 1. **[01 — Matrix-Free Geometric Multigrid (GMG) Solvers](docs/01-matrix-free-gmg-solvers.md)**
    Solver architecture for structural mechanics and heat conduction on uniform/octree voxel grids; library survey (`deal.II`, `MFEM`, `libCEED`, `AMReX`, `hypre`, `Dendro`, `spgrid_topo_opt`, `TOP3D_XL`, `GMGS-3D`, `TOF3D`, `PyTopo3D`, `TopOpt-in-OpenMP-Multi-GPU`, `VoxelFEM`, `NVIDIA Warp`, `Taichi`, `MuSpectre`, `frankensim`).
