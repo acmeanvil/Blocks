@@ -315,10 +315,10 @@ impl DaemonState {
         } else {
             None
         };
-        let _ = study_id;
 
         Ok(SprintVerifyResponse {
             model_id,
+            study_id: Some(study_id),
             max_stress_mpa: summary.estimates.peak_von_mises_pa.unwrap_or(0.0) * 1e-6,
             min_safety_factor: summary.estimates.min_safety_factor,
             max_disp_mm: summary.estimates.max_displacement_m.unwrap_or(0.0) * 1e3,

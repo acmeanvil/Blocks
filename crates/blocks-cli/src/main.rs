@@ -222,7 +222,7 @@ fn main() {
         }
         "serve" => {
             let mut socket_path = default_socket_path();
-            let mut http_addr: Option<String> = Some("127.0.0.1:7420".into());
+            let mut http_addr: Option<String> = Some("127.0.0.1:27184".into());
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {

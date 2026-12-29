@@ -54,7 +54,7 @@ pub struct SprintMaterialSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SprintBcSpec {
     pub id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", alias = "kind")]
     pub bc_type: String,
     pub targets: Vec<String>,
     #[serde(default)]
@@ -118,13 +118,15 @@ pub struct SprintHotspotSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SprintVerifyResponse {
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_id: Option<String>,
     pub max_stress_mpa: f64,
     pub min_safety_factor: Option<f64>,
     pub max_disp_mm: f64,
     pub solve_time_ms: f64,
     pub hotspots: Vec<SprintHotspotSummary>,
     pub confidence: ConfidenceReport,
-    /// Optional shared-memory descriptor for zero-copy WebGPU scalar-field overlay.
+    /// Optional shared-memory descriptor ID for zero-copy WebGPU scalar-field overlay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_field_id: Option<String>,
 }

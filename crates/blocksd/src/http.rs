@@ -138,7 +138,7 @@ fn handle_http(stream: TcpStream, state: Arc<DaemonState>) {
                 &json!({ "error": format!("invalid JSON-RPC body: {e}") }),
             ),
         },
-        ("POST", "/v1/sprint/verify") => match serde_json::from_slice::<Value>(&body) {
+        ("POST", "/v1/sprint/verify") | ("POST", "/solve") => match serde_json::from_slice::<Value>(&body) {
             Ok(params) => {
                 let resp = state.dispatch(RpcRequest {
                     jsonrpc: "2.0".into(),

@@ -48,11 +48,11 @@ impl FeatureType {
     /// Parses either a canonical Puzzle feature name or a Sprint semantic tag alias.
     pub fn from_name_or_sprint_alias(name: &str) -> Option<Self> {
         match name {
-            "fixed" | "fixed_support" => Some(Self::Fixed),
-            "displacement" => Some(Self::Displacement),
+            "fixed" | "fixed_support" | "pinned_support" => Some(Self::Fixed),
+            "displacement" | "frictionless_support" => Some(Self::Displacement),
             "symmetry" => Some(Self::Symmetry),
             "antisymmetry" => Some(Self::Antisymmetry),
-            "force" | "bearing_load" => Some(Self::Force),
+            "force" | "force_load" | "bearing_load" => Some(Self::Force),
             "pressure" => Some(Self::Pressure),
             "traction" => Some(Self::Traction),
             "gravity" => Some(Self::Gravity),

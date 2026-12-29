@@ -11,7 +11,7 @@ use blocksd::{DaemonState, HttpServerHandle, IpcServerHandle, ShmPool, default_s
 
 fn main() {
     let mut socket_path = default_socket_path();
-    let mut http_addr: Option<String> = Some("127.0.0.1:7420".into());
+    let mut http_addr: Option<String> = Some("127.0.0.1:27184".into());
     let mut memory_mb: usize = 1024;
     let mut shm_mb: usize = 64;
     let mut idle_timeout_s: u64 = 900; // 15 min default
