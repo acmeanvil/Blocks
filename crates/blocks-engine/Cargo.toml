@@ -1,0 +1,20 @@
+[package]
+name = "blocks-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blocks-core.workspace = true
+blocks-cht.workspace = true
+blocks-fluid.workspace = true
+blocks-geometry.workspace = true
+blocks-gpu.workspace = true
+blocks-grid.workspace = true
+blocks-puzzle.workspace = true
+blocks-solid.workspace = true
+blocks-thermal.workspace = true
+fidget.workspace = true
+serde.workspace = true
+serde_json.workspace = true

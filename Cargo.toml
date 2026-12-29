@@ -8,6 +8,12 @@ members = [
     "crates/blocks-thermal",
     "crates/blocks-fluid",
     "crates/blocks-solid",
+    "crates/blocks-cht",
+    "crates/blocks-puzzle",
+    "crates/blocks-engine",
+    "crates/blocksd",
+    "crates/blocks-mcp",
+    "crates/blocks-cli",
 ]
 
 [workspace.package]
@@ -21,12 +27,22 @@ blocks-core = { path = "crates/blocks-core" }
 blocks-geometry = { path = "crates/blocks-geometry" }
 blocks-grid = { path = "crates/blocks-grid" }
 blocks-gpu = { path = "crates/blocks-gpu" }
+blocks-thermal = { path = "crates/blocks-thermal" }
+blocks-fluid = { path = "crates/blocks-fluid" }
+blocks-solid = { path = "crates/blocks-solid" }
+blocks-cht = { path = "crates/blocks-cht" }
+blocks-puzzle = { path = "crates/blocks-puzzle" }
+blocks-engine = { path = "crates/blocks-engine" }
+blocksd = { path = "crates/blocksd" }
+blocks-mcp = { path = "crates/blocks-mcp" }
 
 bytemuck = { version = "1.22", features = ["derive"] }
 fidget = { version = "0.5.1", default-features = false, features = ["jit", "rhai", "shapes"] }
+memmap2 = "0.9"
 pollster = "0.4"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 wgpu = "24"
 zip = { version = "2", default-features = false, features = ["deflate"] }

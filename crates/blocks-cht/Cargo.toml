@@ -1,0 +1,14 @@
+[package]
+name = "blocks-cht"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blocks-core.workspace = true
+blocks-fluid.workspace = true
+blocks-geometry.workspace = true
+blocks-gpu.workspace = true
+blocks-grid.workspace = true
+rayon.workspace = true

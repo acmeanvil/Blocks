@@ -1,0 +1,19 @@
+[package]
+name = "blocks-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "blocks"
+path = "src/main.rs"
+
+[dependencies]
+blocks-core.workspace = true
+blocks-engine.workspace = true
+blocks-mcp.workspace = true
+blocks-puzzle.workspace = true
+blocksd.workspace = true
+serde.workspace = true
+serde_json.workspace = true

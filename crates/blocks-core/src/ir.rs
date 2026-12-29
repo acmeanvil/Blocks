@@ -94,8 +94,10 @@ pub struct Feature {
     #[serde(rename = "type")]
     pub feature_type: FeatureType,
     /// Target region names (matching `FeatureRegion::name` or `entity_ref`).
+    #[serde(default)]
     pub targets: Vec<String>,
     /// Named SI parameter values (matching Puzzle's catalog keys, e.g. `x`, `y`, `z`, `p`, `h`, `T_inf`, `U`).
+    #[serde(default)]
     pub values: BTreeMap<String, f64>,
 }
 
@@ -108,6 +110,7 @@ pub enum BackendPreference {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SolverSettings {
     /// Target fine voxel spacing `h` in metres. If `None`, auto-selected from target voxel budget.
     pub voxel_size_m: Option<f32>,

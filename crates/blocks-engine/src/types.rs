@@ -1,0 +1,209 @@
+//! Public request/response data contracts for `blocks-engine::Session`, shared seamlessly
+//! across in-process Rust callers (Clay), `blocksd` JSON-RPC / HTTP, `blocks-mcp`, and `blocks-cli`.
+
+use std::path::PathBuf;
+
+use blocks_core::{ConfidenceReport, FeatureRegion, Hotspot, Physics};
+use blocks_puzzle::{EstimateScalars, SprintMeshPayload};
+use serde::{Deserialize, Serialize};
+
+/// Optional named feature SDF expression attached to a Fidget/Clay Rhai geometry script.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RhaiFeatureSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_ref: Option<String>,
+    /// Rhai SDF expression (in same coordinate units as the parent script) where `|phi| < h` tags the region.
+    pub script: String,
+}
+
+/// Unified geometry input supporting both implicit SDFs (Clay/Fidget) and explicit meshes
+/// (Sprint `face_pick_id`, STL, 3MF, Puzzle ADR 0101 Design Packages, and built-in primitives).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GeometrySourceSpec {
+    Rhai {
+        script: String,
+        bounds_min_m: [f32; 3],
+        bounds_max_m: [f32; 3],
+        /// Coordinate scale from world metres to model units (`1000.0` for Clay mm scripts, `1.0` for SI m).
+        #[serde(default = "default_one")]
+        world_to_model_scale: f32,
+        #[serde(default)]
+        features: Vec<RhaiFeatureSpec>,
+    },
+    StlFile {
+        path: PathBuf,
+        #[serde(default = "default_one")]
+        unit_scale: f32,
+    },
+    ThreeMfFile {
+        path: PathBuf,
+    },
+    DesignPackage {
+        dir: PathBuf,
+    },
+    SprintMesh {
+        payload: SprintMeshPayload,
+    },
+    Box {
+        min_m: [f32; 3],
+        max_m: [f32; 3],
+    },
+    Sphere {
+        center_m: [f32; 3],
+        radius_m: f32,
+    },
+    Cylinder {
+        center_m: [f32; 3],
+        radius_m: f32,
+        half_height_m: f32,
+    },
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoadGeometryRequest {
+    pub name: String,
+    pub source: GeometrySourceSpec,
+    /// Optional target voxel budget used to compute `recommended_voxel_size_m` (default 250_000).
+    #[serde(default)]
+    pub target_voxels: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelSummary {
+    pub model_id: String,
+    pub name: String,
+    pub content_hash: String,
+    pub bounds_min_m: [f32; 3],
+    pub bounds_max_m: [f32; 3],
+    pub recommended_voxel_size_m: f32,
+    pub regions: Vec<FeatureRegion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StudySummary {
+    pub study_id: String,
+    pub model_id: String,
+    pub name: String,
+    pub physics: Physics,
+    pub feature_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SolveOptions {
+    /// Override `StudySpec.settings.voxel_size_m` for this run.
+    #[serde(default)]
+    pub voxel_size_m: Option<f32>,
+    /// Number of lowest natural frequencies to compute after a structural solve (`0` = skip modal).
+    #[serde(default)]
+    pub modal_modes: usize,
+    /// Optional LBM step cap override for fluid/CHT solves.
+    #[serde(default)]
+    pub fluid_max_steps: Option<usize>,
+    /// Use coarse-to-fine `2h -> h` grid sequencing for fluid solves.
+    #[serde(default)]
+    pub fluid_sequenced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolveSummary {
+    pub study_id: String,
+    pub model_id: String,
+    pub physics: Physics,
+    pub backend_used: String,
+    pub warm_started: bool,
+    pub voxel_size_m: f32,
+    pub active_bricks: usize,
+    pub active_voxels: usize,
+    pub estimates: EstimateScalars,
+    pub hotspots: Vec<Hotspot>,
+    pub confidence: ConfidenceReport,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProbeQuery {
+    #[serde(default)]
+    pub points_m: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub regions: Vec<String>,
+    #[serde(default)]
+    pub top_k_hotspots: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProbePointResult {
+    pub position_m: [f32; 3],
+    pub inside_solid: bool,
+    pub sdf_m: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displacement_m: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub von_mises_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity_m_s: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_pa: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProbeRegionResult {
+    pub region_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_ref: Option<String>,
+    pub voxel_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_von_mises_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_temperature_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temperature_k: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProbeResponse {
+    pub study_id: String,
+    pub physics: Physics,
+    pub points: Vec<ProbePointResult>,
+    pub regions: Vec<ProbeRegionResult>,
+    pub hotspots: Vec<Hotspot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompareDelta {
+    pub metric: String,
+    pub unit: String,
+    pub value_a: f64,
+    pub value_b: f64,
+    pub delta: f64,
+    pub delta_pct: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompareReport {
+    pub study_a: String,
+    pub study_b: String,
+    pub physics: Physics,
+    pub deltas: Vec<CompareDelta>,
+    pub summary: String,
+}
+
+/// Dense volumetric field payload returned for `mmap` shared-memory transport & viewport colormaps.
+#[derive(Clone, Debug)]
+pub struct FieldBuffer {
+    pub field_name: String,
+    pub unit: String,
+    pub origin_m: [f32; 3],
+    pub voxel_size_m: f32,
+    pub dims: [u32; 3],
+    pub components: usize,
+    pub data: Vec<f32>,
+}
