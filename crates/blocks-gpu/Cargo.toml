@@ -1,0 +1,19 @@
+[package]
+name = "blocks-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "wgpu WGSL compute runtime (10^3 shared-memory brick halo stencils, hybrid fp32/fp64 PCG reductions) and Rayon CPU fallback"
+
+[dependencies]
+blocks-core.workspace = true
+blocks-grid.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+blocks-geometry.workspace = true

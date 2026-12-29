@@ -1,0 +1,15 @@
+[package]
+name = "blocks-geometry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified GeometrySource trait: Fidget SDF/Rhai and face-tagged Mesh-to-SDF (Sprint/STL/3MF)"
+
+[dependencies]
+blocks-core.workspace = true
+fidget.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zip.workspace = true

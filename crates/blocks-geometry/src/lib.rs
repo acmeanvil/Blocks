@@ -1,0 +1,111 @@
+//! `blocks-geometry`: Unified `GeometrySource` trait bridging both implicit SDFs
+//! (Clay / Fidget JIT + Rhai) and explicit/faceted CAD meshes (Sprint `face_pick_id`
+//! indexed meshes, STL, and 3MF) onto the shared `blocks-grid` brick-sparse backbone.
+
+pub mod fidget_source;
+pub mod mesh_source;
+pub mod primitives;
+
+use blocks_core::{Aabb, FeatureRegion};
+
+pub use fidget_source::{FeatureSdf, FidgetSource};
+pub use mesh_source::MeshSource;
+pub use primitives::{BoxSdf, CylinderSdf, GyroidBoxSdf, SphereSdf};
+
+/// Coarse classification of an axis-aligned box (typically one `8³` brick plus halo margin).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntervalClass {
+    /// Strictly inside the solid everywhere in the box (`phi < -margin`).
+    CompletelyInside,
+    /// Strictly outside the solid / in fluid everywhere in the box (`phi > +margin`).
+    CompletelyOutside,
+    /// Surface `phi = 0` may intersect or lie within `margin` of the box.
+    Intersecting,
+}
+
+/// Common geometry interface consumed by `blocks-grid`.
+///
+/// Sign convention (standard SDF):
+/// - `phi(x) < 0` inside the solid body
+/// - `phi(x) = 0` on the exact boundary surface
+/// - `phi(x) > 0` in void / fluid exterior
+/// - Outward unit normal `n(x) = grad(phi) / |grad(phi)|` points from solid into void/fluid.
+pub trait GeometrySource: Send + Sync {
+    /// World-space bounding box of the solid geometry in metres (SI).
+    fn bounds(&self) -> Aabb;
+
+    /// Deterministic content hash for dirty-brick caching and study run keys.
+    fn content_hash(&self) -> u64;
+
+    /// Coarse classification of an entire `8³` brick (+ `margin`) to skip empty/interior bricks.
+    fn classify_aabb(&self, aabb: Aabb, margin: f32) -> IntervalClass;
+
+    /// Batch-evaluate signed distance `phi(x)` (in metres) at world-space points.
+    fn eval_sdf_batch(&self, points: &[[f32; 3]], out_phi: &mut [f32]);
+
+    /// Batch-evaluate both Lipschitz-normalized signed distance `phi(x)` and outward unit normal `n(x)`.
+    ///
+    /// Default implementation uses `eval_sdf_batch` + central finite differences; backends with
+    /// exact autodiff (`FidgetSource`) or exact closest-triangle queries (`MeshSource`) override this
+    /// for higher speed and accuracy.
+    fn eval_sdf_and_normal_batch(
+        &self,
+        points: &[[f32; 3]],
+        eps: f32,
+        out_phi: &mut [f32],
+        out_normals: &mut [[f32; 3]],
+    ) {
+        self.eval_sdf_batch(points, out_phi);
+        let n = points.len();
+        if n == 0 {
+            return;
+        }
+        let mut probe = Vec::with_capacity(n * 6);
+        for p in points {
+            probe.push([p[0] + eps, p[1], p[2]]);
+            probe.push([p[0] - eps, p[1], p[2]]);
+            probe.push([p[0], p[1] + eps, p[2]]);
+            probe.push([p[0], p[1] - eps, p[2]]);
+            probe.push([p[0], p[1], p[2] + eps]);
+            probe.push([p[0], p[1], p[2] - eps]);
+        }
+        let mut vals = vec![0.0f32; probe.len()];
+        self.eval_sdf_batch(&probe, &mut vals);
+        let inv_2eps = 0.5 / eps;
+        for i in 0..n {
+            let base = i * 6;
+            let gx = (vals[base] - vals[base + 1]) * inv_2eps;
+            let gy = (vals[base + 2] - vals[base + 3]) * inv_2eps;
+            let gz = (vals[base + 4] - vals[base + 5]) * inv_2eps;
+            let len = (gx * gx + gy * gy + gz * gz).sqrt();
+            if len > 1e-12 {
+                out_normals[i] = [gx / len, gy / len, gz / len];
+                out_phi[i] /= len;
+            } else {
+                out_normals[i] = [0.0, 0.0, 1.0];
+            }
+        }
+    }
+
+    /// Named boundary/body feature regions (`id >= 1`; `0` is reserved for untagged wall/interior).
+    fn feature_regions(&self) -> &[FeatureRegion];
+
+    /// Assigns each boundary voxel to its owning named region ID (`0` if untagged).
+    fn tag_boundary_voxels(
+        &self,
+        points: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        voxel_size: f32,
+        out_tags: &mut [u16],
+    );
+}
+
+/// FNV-1a 64-bit hash helper for deterministic geometry content hashes.
+pub(crate) fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}

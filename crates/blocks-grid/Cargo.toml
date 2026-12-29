@@ -1,0 +1,15 @@
+[package]
+name = "blocks-grid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared 8^3 brick-sparse voxel backbone, 27-neighbor adjacency, exact SDF cut-cell volume/area, and GMG hierarchy"
+
+[dependencies]
+blocks-core.workspace = true
+blocks-geometry.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
