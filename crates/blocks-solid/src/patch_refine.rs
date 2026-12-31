@@ -487,13 +487,14 @@ impl LocalPatchRefiner {
 
         // 5. Recover fine h/2 SPR stresses strictly away from artificial cut-perimeter nodes
         //    (Saint-Venant interior window >= 1.5*h_c inside cut faces).
-        let (_stresses, _raw_peak, fine_hotspots) = StressRecovery::recover(
+        let fine_hotspots = StressRecovery::recover(
             &fine_grid,
             &hier.levels[0],
             &hier.elem_region_tags,
             &u_fine,
             8,
-        );
+        )
+        .hotspots;
 
         let margin = 1.5 * h_c;
         let is_interior_valid = |pos: [f32; 3]| -> bool {

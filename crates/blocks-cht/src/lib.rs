@@ -8,11 +8,13 @@
 //! and exact global energy conservation.
 
 pub mod energy;
+pub mod estimate;
 pub mod model;
 pub mod solver;
 
 #[cfg(test)]
 mod robustness_tests;
 
+pub use estimate::{METHOD_TWO_GRID_CHT, TwoGridChtEstimate, two_grid_cht_estimate};
 pub use model::{ChtProblem, ChtThermalBc};
 pub use solver::{ChtResult, ChtSolver};

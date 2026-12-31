@@ -1,9 +1,7 @@
 # cargo-deny configuration used by .github/workflows/ci.yml.
 #
-# The licence allow-list was derived from the `license` fields of the crates
-# pinned in Cargo.lock (read from the local registry cache). It has NOT been
-# run through cargo-deny locally (the tool was not installed and the network
-# was unavailable when it was written), so the first CI run is the real check.
+# Checked locally with cargo-deny 0.19 against the committed Cargo.lock:
+#   cargo deny --locked check advisories bans licenses sources
 
 [graph]
 all-features = true
@@ -11,6 +9,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# No advisory is ignored. If one ever has to be, give its id and the reason it does not apply,
+# and pass the same id to `cargo audit --ignore` in .github/workflows/ci.yml. (cargo-audit has
+# one ignore that cargo-deny does not need, RUSTSEC-2024-0436 "paste is unmaintained":
+# cargo-deny does not report unmaintained crates that are only transitive dependencies.)
+ignore = []
 
 [licenses]
 version = 2
@@ -31,6 +34,9 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
+# No registry dependency may use a wildcard version. The workspace crates depend on each other
+# by path with no version (`x.workspace = true`); that is allowed because every one of them is
+# marked `publish = false` (none is published to crates.io).
 wildcards = "deny"
 allow-wildcard-paths = true
 

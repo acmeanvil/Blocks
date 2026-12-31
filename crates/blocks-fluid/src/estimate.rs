@@ -76,7 +76,7 @@ pub fn face_band_mean_pressure_pa(
             n += 1;
         }
     });
-    let mean = (n > 0).then(|| sum / n as f64)?;
+    let mean = (n > 0).then_some(sum / n as f64)?;
     mean.is_finite().then_some(mean)
 }
 

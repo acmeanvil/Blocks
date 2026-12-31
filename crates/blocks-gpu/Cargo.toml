@@ -2,6 +2,7 @@
 name = "blocks-gpu"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "wgpu WGSL compute runtime (10^3 shared-memory brick halo stencils, hybrid fp32/fp64 PCG reductions) and Rayon CPU fallback"

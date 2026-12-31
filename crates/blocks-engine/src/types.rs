@@ -3,7 +3,9 @@
 
 use std::path::PathBuf;
 
-use blocks_core::{ConfidenceReport, FeatureRegion, Hotspot, InterpretedFeature, Physics};
+use blocks_core::{
+    ConfidenceReport, FeatureRegion, Hotspot, InterpretedFeature, Physics, ResultFieldKind,
+};
 use blocks_puzzle::{EstimateScalars, SprintMeshPayload};
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +155,65 @@ pub struct SolveSummary {
     /// target with what it resolved to and the surface area [m^2] it covers on the solved grid.
     #[serde(default)]
     pub interpreted_features: Vec<InterpretedFeature>,
+    /// One entry per computed natural frequency (empty unless `modal_modes > 0`), in
+    /// ascending order. `estimates.modal_frequencies_hz` lists the same modes.
+    #[serde(default)]
+    pub modes: Vec<ModeInfo>,
+    /// Confidence in the natural frequencies, from their own evidence: every mode's
+    /// eigen-pair residual and the change of each frequency between the `2h` and the `h`
+    /// grid. `confidence` covers the static stage (for a modal-only solve, which has no
+    /// static stage, `confidence` is this report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_confidence: Option<ConfidenceReport>,
+}
+
+/// One natural frequency of a modal solve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModeInfo {
+    /// 1-based, ascending in frequency; the mode shape is the field `mode_shape_<index>`.
+    pub index: usize,
+    pub frequency_hz: f64,
+    /// `true` only when the eigen-pair residual met the solver's tolerance.
+    pub converged: bool,
+    /// Relative eigen-pair residual (bounds the relative error of the eigenvalue against the
+    /// discrete model); `null` if it could not be measured.
+    pub residual: Option<f64>,
+    /// `100 |f_h - f_2h| / f_h` from the `2h` comparison solve, when one was completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_change_pct: Option<f64>,
+}
+
+/// A result field that exists for one solved study.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResultFieldInfo {
+    /// Name accepted by `Session::extract_field_f32`.
+    pub name: String,
+    pub unit: String,
+    pub kind: ResultFieldKind,
+    pub label: String,
+    /// Values per voxel (1 or 3).
+    pub components: usize,
+    /// Smallest and largest value over the voxels that have one (of the magnitude, for a
+    /// vector field); `null` when no voxel has a finite value.
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+/// A scalar or a 3-vector; serialises as a number or as `[x, y, z]`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FieldValue {
+    Scalar(f64),
+    Vector([f64; 3]),
+}
+
+/// The value of one result field at a probe point.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProbeFieldValue {
+    pub name: String,
+    pub unit: String,
+    pub kind: ResultFieldKind,
+    pub value: FieldValue,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -182,6 +243,10 @@ pub struct ProbePointResult {
     pub velocity_m_s: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_pa: Option<f64>,
+    /// Every result field of the study that has a value at this point, with its unit (the
+    /// same names `Session::result_fields` lists). A field with no value here has no row.
+    #[serde(default)]
+    pub fields: Vec<ProbeFieldValue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

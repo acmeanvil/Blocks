@@ -389,7 +389,8 @@ The live endpoint is authoritative; this table is a dated copy.
 | `POST /v1/sprint/verify` | Synchronous Sprint verify (§10) |
 | `DELETE /v1/studies/{id}` | Free a study |
 | `DELETE /v1/models/{id}` | Free a model and its studies |
-| `GET /v1/fields/{study_id}/{field}` | Binary little-endian `f32` field; `X-Blocks-Field`, `-Unit`, `-Dims`, `-Origin`, `-Voxel-Size`, `-Components` headers |
+| `GET /v1/fields/{study_id}` | Which result fields exist for a solved study, with unit, kind, components and grid (§9.8) |
+| `GET /v1/fields/{study_id}/{field}` | Binary little-endian `f32` field; `X-Blocks-Field`, `-Unit`, `-Kind`, `-Components`, `-Dims`, `-Origin`, `-Voxel-Size`, `-Encoding` headers (§9.8) |
 | `POST /v1/jobs` | Submit `{method, params}` → `202 {job_id}` |
 | `GET /v1/jobs`, `GET /v1/jobs/{id}` | List jobs / job status |
 | `GET /v1/jobs/{id}/result?wait_ms=N` | `202` while pending, `200` with the result, or the job's error. `wait_ms` is capped at 60 000 |
@@ -401,8 +402,9 @@ The live endpoint is authoritative; this table is a dated copy.
 
 Available on the Unix socket (newline-delimited) and on `POST /v1/rpc`:
 `health`, `capabilities`, `metrics`, `load_geometry`, `update_geometry`, `configure_study`,
-`solve`, `probe`, `compare`, `drop_study`, `drop_model`, `export_study_bundle`, `sprint_verify`,
-`job_submit`, `job_status`, `job_result`, `job_list`, `job_cancel` (alias `cancel`).
+`solve`, `probe`, `list_fields`, `compare`, `drop_study`, `drop_model`, `export_study_bundle`,
+`export_results`, `sprint_verify`, `job_submit`, `job_status`, `job_result`, `job_list`,
+`job_cancel` (alias `cancel`).
 
 `export_puzzle` no longer exists (`method_not_found`). `publish_field_shm` answers `removed`:
 the shared-memory field transport was deleted, and fields are served over HTTP.
@@ -418,6 +420,26 @@ the shared-memory field transport was deleted, and fields are served over HTTP.
   `POST /v1/jobs/{client_job_id}/cancel` on a second connection. Reusing an id that is still in the
   job table is refused with `job_id_conflict`.
 - The last 256 finished jobs are kept for status and result queries.
+- **Progress.** Every job status carries `progress`: `null` until the job reports something,
+  then `{phase, iteration, max_iterations, residual, fraction}`. `phase` is a string; the other
+  four are numbers or `null`. A value is `null` whenever the solver did not report it: the daemon
+  never estimates an iteration count, a residual or a fraction, a non-finite residual is sent as
+  `null`, and `fraction` is clamped to `[0, 1]`. The last report stays on a finished job. Phases
+  the daemon reports itself are `loading_geometry`, `configuring_study`, `extracting_field` and
+  `exporting`.
+  During a solve the object is the engine's own report, once per solver iteration
+  (`Session::solve_with_progress`). `phase` is then one of `grid_build`, `structural_pcg`,
+  `agfem_pcg`, `thermal_pcg`, `thermal_sbm_pcg`, `lbm_time_stepping`, `cht_energy_bicgstab`,
+  `modal_subspace`, prefixed with `error_estimate/`, `patch_refinement/`, `modal/` or
+  `modal_error_estimate/` when it is not the main solve; clients should treat the list as open.
+  `iteration` restarts in every phase. `fraction` is non-null only for `lbm_time_stepping`
+  (step over step budget); no fraction is derived from an iteration cap, because an iterative
+  solve usually stops before its cap. Inside the two modal stages only the subspace iteration
+  carries numbers: its inner linear solves restart for every mode and sweep, so they are
+  reported by phase alone (`rpc::job_progress_from_engine`).
+- `POST /v1/jobs` (RPC `job_submit`) accepts the same optional `client_job_id` next to `method`
+  and `params`, with the same rules: the job is addressed by that id on every job route, a
+  malformed id is `invalid_params`, an id still in the job table is `job_id_conflict`.
 
 ### 9.5 Limits (defaults)
 
@@ -474,9 +496,77 @@ them `unauthorized` (401), `forbidden_host` and `forbidden_origin` (403), `metho
 
 `schemas/` holds JSON Schema (draft 2020-12) generated from the Rust types:
 `sprint-verify-request.schema.json`, `sprint-verify-response.schema.json`,
-`error-body.schema.json`. `cargo test -p blocksd --test schemas` fails if they are stale;
-regenerate with `BLOCKS_UPDATE_SCHEMAS=1 cargo test -p blocksd --test schemas`. Other clients
-should validate against these files in their own CI.
+`error-body.schema.json`, `job-status.schema.json` (with `progress`),
+`result-fields.schema.json` (the `result_fields` list of a physics),
+`study-fields.schema.json` (`GET /v1/fields/{study_id}`) and `exported-results.schema.json`
+(`export_results`, and the content of `results.json`). `cargo test -p blocksd --test schemas`
+fails if they are stale; regenerate with
+`BLOCKS_UPDATE_SCHEMAS=1 cargo test -p blocksd --test schemas`. CI regenerates them and fails on
+a diff. Other clients should validate against these files in their own CI. The MCP server builds
+its tool schemas with the same generator (§11).
+
+### 9.8 Result fields
+
+**Which fields exist.** Each entry of `physics[]` in `/v1/capabilities` lists
+`result_fields: [{name, unit, kind, label, available}]`, where `kind` is `scalar` (one value per
+voxel) or `vector` (three) and `available` says in plain text when the field exists. The table
+comes from the engine (`blocks_core::capabilities()`); the daemon holds no list of its own. A
+name may contain the template `<n>` for a numbered family. The fields one
+solved study actually has are listed by `GET /v1/fields/{study_id}` (RPC `list_fields`):
+`{study_id, physics, fields: [{name, unit, kind, label, components, min, max}], grid: {dims,
+origin_m, voxel_size_m}, encoding}`, with `mode_shape_1..k` expanded. `min` and `max` are over
+the voxels that have a value (for a vector, of its magnitude) and are `null` when none has.
+A field that does not exist for the study is not listed and is
+refused by name (422 `invalid_parameter`) on the field route; it is never served as zeros.
+
+Fields, by physics tag:
+
+| Physics | Field | Unit | Kind | Exists when |
+| :--- | :--- | :--- | :--- | :--- |
+| `solid_mechanics` | `von_mises_pa` | Pa | scalar | static result |
+| `solid_mechanics` | `displacement` | m | vector | static result |
+| `solid_mechanics` | `displacement_magnitude` | m | scalar | static result |
+| `solid_mechanics` | `safety_factor` | 1 | scalar | the material has a yield strength |
+| `solid_mechanics` | `mode_shape_<n>` | 1 | vector | one per computed mode (`modal_modes > 0`); largest displacement scaled to 1 |
+| `heat_transfer` | `temperature_k` | K | scalar | always |
+| `heat_transfer` | `heat_flux_magnitude` | W/m² | scalar | always |
+| `fluid_flow` | `velocity` | m/s | vector | always |
+| `fluid_flow` | `velocity_mag_m_s` | m/s | scalar | always |
+| `fluid_flow` | `pressure_pa` | Pa | scalar | always |
+| `conjugate_heat_transfer` | `temperature_k`, `velocity`, `velocity_mag_m_s`, `pressure_pa` | as above | | always |
+
+Names the engine already used were kept rather than renamed, and no alias exists. Clients must
+read the names from `result_fields`, not hard-code them. `sdf_m` (the geometry's signed distance,
+not a result) and `default` (the study's primary field) are also served by the field route but
+are not listed.
+
+**Binary encoding** of `GET /v1/fields/{study_id}/{field}`: raw IEEE-754 `f32`, little-endian,
+`dims[0] * dims[1] * dims[2] * components` values. Voxel `(x, y, z)` is at index
+`i = x + dims[0] * (y + dims[1] * z)` (x varies fastest). A vector field is interleaved: the
+x, y, z components of voxel `i` are values `3i`, `3i+1`, `3i+2`. The centre of voxel `(x, y, z)`
+is `origin + (index + 0.5) * voxel_size` in metres. Voxels with no value hold 0.0 (293.15 for
+conjugate-heat-transfer temperature outside the grid). The response headers repeat the
+unit, kind, component count, dims, origin and voxel size, and `X-Blocks-Encoding` is
+`f32-le; order=x-fastest; layout=interleaved`.
+
+**Probe.** Each entry of `points[]` in a `probe` result carries, besides the engine's typed
+members, `fields: [{name, unit, kind, value}]`: one row for every result field that has a value
+at that point (`value` is a number, or `[x, y, z]` for a vector), under the same names as
+`result_fields`. The rows are produced by the engine and agree with the typed members. A field
+with no value at a point has no row; nothing is zero-filled.
+
+**Export.** RPC `export_results {study_id, out_dir, format?, overwrite?}` writes every field of
+the study to `out_dir/results.vti` (VTK XML ImageData, ascii, one `CellData` array per field with
+`NumberOfComponents` 1 or 3 and a `unit` attribute holding the SI unit) and `out_dir/results.json`
+(the returned document: study, physics, grid, and per field its name, unit, kind, label,
+components, and the same `min` and `max` as the listing). `out_dir` must
+be inside a workspace root; an existing `results.vti` or `results.json` is replaced only with
+`overwrite: true`; both files are written under temporary names and renamed. `format` accepts
+only `vti` (anything else is `unsupported_feature`). A field containing a non-finite value fails
+the export instead of being written. The CLI equivalent is `blocks solve <file>
+--export-results <dir>`. The export is tested by reading the file back and comparing it value
+for value with the binary field route. The grid is regular, so ImageData represents it exactly;
+an unstructured (VTU) export is not implemented.
 
 ## 10. Sprint verify contract
 
@@ -510,14 +600,34 @@ with `escalation`.
 embeds its own session. Tools:
 
 `blocks_capabilities`, `blocks_load_geometry`, `blocks_configure_study`, `blocks_solve`,
-`blocks_cancel`, `blocks_probe`, `blocks_compare`, `blocks_drop_study`,
-`blocks_export_study_bundle`.
+`blocks_cancel`, `blocks_probe`, `blocks_list_fields`, `blocks_compare`, `blocks_drop_study`,
+`blocks_export_study_bundle`, `blocks_export_results`.
 
 - Tool descriptions state units, taken from the capabilities table.
+- **Typed schemas.** Every tool declares an `inputSchema` and an `outputSchema`, and returns its
+  result as `structuredContent`. The schemas are generated from Rust types
+  (`crates/blocks-mcp/src/tools.rs`) with the generator that writes `schemas/` (§9.7); the
+  argument types are the structs the server deserialises a call into. `blocks_list_fields` and
+  `blocks_export_results` declare the published `study-fields` and `exported-results` schemas
+  themselves. Two exceptions: the `inputSchema` of `blocks_load_geometry` and
+  `blocks_configure_study` is written by hand for the members that are engine types (geometry
+  source, features, settings, material), because those types do not derive a schema; a test
+  holds the hand-written parts to the engine types. Results that come from the engine are
+  described by mirror types naming the members a client may rely on; a test checks a real
+  result of every tool against its `outputSchema`.
 - `blocks_solve` sends `notifications/progress` about once a second when the request carries a
-  `progressToken`. Progress is elapsed whole seconds with no total: the engine reports no
-  completion fraction.
-- A `notifications/cancelled` for an in-flight request cancels the solve, as does `blocks_cancel`.
+  `progressToken`. `progress` is elapsed whole seconds and there is no `total`. When the server
+  drives `blocksd`, the daemon job's `progress` object (§9.4) is passed on unchanged in
+  `_meta.blocks_progress` and its non-null members are spelled out in the message. With the
+  embedded session the same object is built from the engine's progress reports. Nothing is
+  estimated in either case.
+- A `notifications/cancelled` for an in-flight request cancels the solve, as does `blocks_cancel`
+  (in remote mode the cancellation is forwarded to the daemon job).
+- **Daemon restarts.** If `blocksd` goes away, the next call reconnects once and retries; while
+  it is down every call answers `daemon_unavailable` and the server stays usable. Ids issued
+  before the reconnect are refused with `not_found` and a message saying the daemon was
+  restarted. A restart *during* a solve ends that call with `daemon_restarted`, stating that the
+  solve was lost and what to redo, rather than the new daemon's "unknown job".
 - File paths are confined to workspace roots; the default root is the server's working directory.
 
 ## 12. Study bundles and the route to Puzzle
@@ -585,10 +695,10 @@ dates are attached: none of this is scheduled.
 | A GPU multigrid V-cycle for the structural solver | Only the operator application runs on the GPU, and only on request |
 | GPU memory (VRAM) cap and device-lost recovery | Not started; the memory budget covers engine arrays only |
 | Client auto-spawn of the daemon by a library | Not in Blocks; each client starts `blocksd` itself |
-| VTU export | Not started; study bundles carry VTI and CSV |
-| Completion percentage for a running solve | Not reported; progress is elapsed time |
+| VTU export | Not started. Results are exported as VTI (`export_results`, §9.8), which represents the regular grid exactly |
+| Completion percentage for a running solve | `fraction` is reported only for the fluid time stepping, which has a step budget. Every other solver loop reports iteration and residual with `fraction: null` (§9.4) |
 | Enforced accuracy and latency gates | Only the single-geometry assertions of §6 exist; there is no latency benchmark |
-| macOS signing and notarisation of release binaries | Placeholder CI step only; artifacts are unsigned |
+| macOS signing and notarisation of release binaries | The release workflow has real `codesign` and `notarytool` steps that run when the signing secrets are set (operations guide §12). No secrets are configured, so artifacts are unsigned, and the steps have never run against real Apple credentials |
 | Removing the `blocks-engine → blocks-puzzle` dependency | Open |
 
 **Why there is no Windows build.** The daemon's local security rests on POSIX primitives: the

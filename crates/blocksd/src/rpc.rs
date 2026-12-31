@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use blocks_core::{Aabb, BlocksError, SolverSettings, StudySpec};
 use blocks_engine::{
     FieldBuffer, GeometrySourceSpec, LoadGeometryRequest, ProbeQuery, Session, SolveOptions,
-    SolveSummary,
+    SolveProgress, SolveSummary,
 };
 use blocks_puzzle::sprint::{
     InterpretedBc, SPRINT_MANIFEST_SCHEMA_VERSION, SprintFaceAnchor, SprintMaterialUsed,
@@ -50,7 +50,8 @@ use blocks_puzzle::sprint::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::jobs::{JobFn, JobManager, JobState, JobStatus};
+use crate::fields::{contain_results_export, export_results, list_study_fields};
+use crate::jobs::{JobFn, JobManager, JobProgress, JobState, JobStatus, progress_reporter};
 use crate::paths::{
     ContainedOpError, PathDenied, WorkspaceRoots, contain_export, contain_geometry_source,
     export_contained,
@@ -600,10 +601,21 @@ impl DaemonState {
                     method: String,
                     #[serde(default)]
                     params: Value,
+                    /// Optional client-chosen id (1-64 characters of `[A-Za-z0-9_-]`) the job
+                    /// is registered under, so the client can poll and cancel it without
+                    /// waiting for this reply. An id still in the job table is refused with
+                    /// `job_id_conflict`.
+                    #[serde(default)]
+                    client_job_id: Option<String>,
                 }
                 let p: P = parse_params(params)?;
+                if let Some(id) = &p.client_job_id {
+                    crate::jobs::validate_client_job_id(id)?;
+                }
                 let job = self.build_job(&p.method, p.params)?;
-                let job_id = self.jobs.submit(&p.method, job)?;
+                let job_id = self
+                    .jobs
+                    .submit_as(&p.method, job, p.client_job_id.as_deref())?;
                 Ok(json!({ "job_id": job_id, "state": JobState::Queued, "method": p.method }))
             }
             "job_status" => {
@@ -726,7 +738,13 @@ impl DaemonState {
                 }
                 let p: P = parse_params(params)?;
                 Ok(Box::new(move |sess, cancel| {
-                    to_json(sess.solve(&p.study_id, p.options, Some(cancel))?)
+                    let report = engine_progress_sink();
+                    to_json(sess.solve_with_progress(
+                        &p.study_id,
+                        p.options,
+                        Some(cancel),
+                        Some(&report),
+                    )?)
                 }))
             }
             "probe" => {
@@ -740,6 +758,47 @@ impl DaemonState {
                 let p: P = parse_params(params)?;
                 Ok(Box::new(move |sess, _| {
                     to_json(sess.probe(&p.study_id, p.query)?)
+                }))
+            }
+            "list_fields" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct P {
+                    study_id: String,
+                }
+                let p: P = parse_params(params)?;
+                Ok(Box::new(move |sess, _| {
+                    to_json(list_study_fields(sess, &p.study_id)?)
+                }))
+            }
+            "export_results" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct P {
+                    study_id: String,
+                    out_dir: PathBuf,
+                    /// Only `vti` is written today; the default.
+                    #[serde(default)]
+                    format: Option<String>,
+                    /// Replace an existing `results.vti` / `results.json` (default false).
+                    #[serde(default)]
+                    overwrite: bool,
+                }
+                let p: P = parse_params(params)?;
+                if let Some(f) = p.format.as_deref()
+                    && f != "vti"
+                {
+                    return Err(RpcFailure::validation(
+                        "unsupported_feature",
+                        format!(
+                            "result export format '{f}' is not supported; the only format is 'vti' (VTK XML ImageData)"
+                        ),
+                    ));
+                }
+                let dest = contain_results_export(&self.roots, &p.out_dir, p.overwrite)?;
+                Ok(Box::new(move |sess, _| {
+                    progress_reporter().phase("exporting");
+                    to_json(export_results(sess, &p.study_id, &dest)?)
                 }))
             }
             "compare" => {
@@ -831,14 +890,22 @@ impl DaemonState {
                 let name = p.name;
                 let mesh = p.mesh;
                 Ok(Box::new(move |sess, cancel| {
+                    let progress = progress_reporter();
+                    progress.phase("loading_geometry");
                     let model = sess.load_geometry(LoadGeometryRequest {
                         name,
                         source: GeometrySourceSpec::SprintMesh { payload: mesh },
                         target_voxels: None,
                     })?;
+                    progress.phase("configuring_study");
                     let study = sess.configure_study(&model.model_id, interp.spec, None)?;
-                    let summary =
-                        sess.solve(&study.study_id, SolveOptions::default(), Some(cancel))?;
+                    let report = engine_progress_sink();
+                    let summary = sess.solve_with_progress(
+                        &study.study_id,
+                        SolveOptions::default(),
+                        Some(cancel),
+                        Some(&report),
+                    )?;
                     let mut resp = build_sprint_verify_response(
                         model.model_id,
                         &summary,
@@ -867,6 +934,7 @@ impl DaemonState {
         let study = study_id.to_string();
         let field = field_name.to_string();
         let job: JobFn = Box::new(move |sess: &mut Session, _: &AtomicBool| {
+            progress_reporter().phase("extracting_field");
             let fb = sess.extract_field_f32(&study, &field)?;
             let _ = tx.send(fb);
             Ok(Value::Null)
@@ -942,6 +1010,37 @@ pub fn capabilities_document() -> Value {
     doc
 }
 
+/// The callback handed to `Session::solve_with_progress`: copies each engine report into the
+/// running job's `progress`, one to one. Nothing is derived: a value the engine did not give
+/// stays `null`.
+///
+/// One adjustment. Inside the modal stages (`modal/...`, `modal_error_estimate/...`) the
+/// eigen-solver runs many short inner linear solves, whose iteration counters restart every
+/// few steps and say nothing about how far the modes are. For those inner solves only the
+/// phase is reported; the subspace iteration itself (`.../modal_subspace`) is reported in full.
+fn engine_progress_sink() -> impl Fn(&SolveProgress) {
+    let reporter = progress_reporter();
+    move |p: &SolveProgress| reporter.report(job_progress_from_engine(p))
+}
+
+/// How an engine progress report appears in a job's `progress` (also used by `blocks-mcp`
+/// for its in-process solves, so both paths report alike).
+pub fn job_progress_from_engine(p: &SolveProgress) -> JobProgress {
+    let modal_inner = (p.phase.starts_with("modal/")
+        || p.phase.starts_with("modal_error_estimate/"))
+        && !p.phase.ends_with("/modal_subspace");
+    if modal_inner {
+        return JobProgress::phase(p.phase.clone());
+    }
+    JobProgress {
+        phase: p.phase.clone(),
+        iteration: Some(p.iteration),
+        max_iterations: p.max_iterations,
+        residual: p.residual,
+        fraction: p.fraction,
+    }
+}
+
 /// 16 hex digits identifying the capabilities document (FNV-1a 64 over its canonical JSON:
 /// `serde_json` writes object keys in sorted order). A client caches `/v1/capabilities` and
 /// refetches when the hash reported by `/v1/health` changes.
@@ -1013,6 +1112,51 @@ mod tests {
     use super::*;
     use blocks_core::{Feature, FeatureType, Hotspot, Material, Physics};
     use blocks_puzzle::EstimateScalars;
+
+    fn engine_progress(phase: &str) -> SolveProgress {
+        SolveProgress {
+            phase: phase.to_string(),
+            iteration: 7,
+            max_iterations: Some(200),
+            residual: Some(1.5e-4),
+            fraction: None,
+        }
+    }
+
+    #[test]
+    fn engine_progress_is_passed_on_except_inside_modal_inner_solves() {
+        // An ordinary solver loop: every number the engine reported, nothing added.
+        for phase in [
+            "structural_pcg",
+            "error_estimate/structural_pcg",
+            "thermal_pcg",
+            "cht_energy_bicgstab",
+            "modal/modal_subspace",
+            "modal_error_estimate/modal_subspace",
+        ] {
+            let p = job_progress_from_engine(&engine_progress(phase));
+            assert_eq!(p.phase, phase);
+            assert_eq!(p.iteration, Some(7));
+            assert_eq!(p.max_iterations, Some(200));
+            assert_eq!(p.residual, Some(1.5e-4));
+            assert_eq!(
+                p.fraction, None,
+                "no fraction is derived from the iteration cap"
+            );
+        }
+        // The inner linear solves of a modal stage restart for every mode and sweep, so their
+        // counters say nothing about how far the stage is: the phase alone is reported.
+        for phase in ["modal/structural_pcg", "modal_error_estimate/agfem_pcg"] {
+            let p = job_progress_from_engine(&engine_progress(phase));
+            assert_eq!(p, JobProgress::phase(phase));
+            assert_eq!(p.iteration, None);
+            assert_eq!(p.residual, None);
+        }
+        // A fraction is passed on only where the engine supplied one.
+        let mut lbm = engine_progress("lbm_time_stepping");
+        lbm.fraction = Some(0.25);
+        assert_eq!(job_progress_from_engine(&lbm).fraction, Some(0.25));
+    }
 
     /// A summary from a real (tiny, CPU) solve, so these tests never construct the engine's
     /// `SolveSummary` / `ConfidenceReport` field by field and keep compiling when they grow.

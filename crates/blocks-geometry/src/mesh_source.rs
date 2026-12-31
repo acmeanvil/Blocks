@@ -503,7 +503,11 @@ impl MeshSource {
             let file = archive
                 .by_index(i)
                 .map_err(|e| BlocksError::InvalidMesh(format!("3MF entry error: {e}")))?;
-            if file.name().to_ascii_lowercase().ends_with(".model") {
+            let name = file
+                .name()
+                .map_err(|e| BlocksError::InvalidMesh(format!("3MF entry name error: {e}")))?
+                .to_ascii_lowercase();
+            if name.ends_with(".model") {
                 // The declared size is attacker-controlled; cap what is actually inflated.
                 let mut limited = file.take(MAX_3MF_MODEL_BYTES as u64 + 1);
                 let mut raw = Vec::new();

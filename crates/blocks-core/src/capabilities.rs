@@ -49,11 +49,49 @@ pub struct MaterialRequirement {
     pub required_properties: Vec<String>,
 }
 
+/// Whether a result field has one value per voxel or a 3-vector per voxel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultFieldKind {
+    Scalar,
+    Vector,
+}
+
+impl ResultFieldKind {
+    /// Values stored per voxel: 1 for a scalar, 3 for a vector.
+    pub fn components(self) -> usize {
+        match self {
+            Self::Scalar => 1,
+            Self::Vector => 3,
+        }
+    }
+}
+
+/// One result field a solved study of a physics can serve (field extraction and probe).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultFieldCapability {
+    /// Field name. A name containing `<n>` is a template: the concrete names are `..._1`,
+    /// `..._2`, ... (for example `mode_shape_<n>`, one per computed mode).
+    pub name: String,
+    /// SI unit of the values.
+    pub unit: String,
+    pub kind: ResultFieldKind,
+    /// Plain-language name for a legend or a menu.
+    pub label: String,
+    /// When the field exists: `always`, or the condition (a material property or a solve
+    /// option) without which it is absent rather than filled.
+    pub available: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicsCapability {
     pub physics: Physics,
     pub features: Vec<FeatureCapability>,
     pub materials: Vec<MaterialRequirement>,
+    /// Result fields a solved study of this physics serves. Names here are the names field
+    /// extraction and probe use.
+    #[serde(default)]
+    pub result_fields: Vec<ResultFieldCapability>,
 }
 
 /// One per-solve option (a field of the engine's `SolveOptions`).
@@ -157,14 +195,159 @@ pub const HOTSPOT_QUANTITY_UNITS: [(&str, &str); 3] = [
     ("velocity_mag_m_s", u::METRE_PER_SECOND),
 ];
 
-/// Units of the volumetric fields by field name.
-pub const FIELD_UNITS: [(&str, &str); 5] = [
-    ("von_mises_pa", u::PASCAL),
-    ("temperature_k", u::KELVIN),
-    ("velocity_mag_m_s", u::METRE_PER_SECOND),
-    ("pressure_pa", u::PASCAL),
-    ("sdf_m", u::METRE),
+/// Units of the volumetric fields by field name (`mode_shape_<n>` stands for `mode_shape_1`,
+/// `mode_shape_2`, ...).
+pub const FIELD_UNITS: [(&str, &str); 11] = [
+    (FIELD_VON_MISES, u::PASCAL),
+    (FIELD_DISPLACEMENT, u::METRE),
+    (FIELD_DISPLACEMENT_MAGNITUDE, u::METRE),
+    (FIELD_SAFETY_FACTOR, u::DIMENSIONLESS),
+    (FIELD_MODE_SHAPE_TEMPLATE, u::DIMENSIONLESS),
+    (FIELD_TEMPERATURE, u::KELVIN),
+    (FIELD_HEAT_FLUX_MAGNITUDE, u::WATT_PER_SQUARE_METRE),
+    (FIELD_VELOCITY, u::METRE_PER_SECOND),
+    (FIELD_VELOCITY_MAGNITUDE, u::METRE_PER_SECOND),
+    (FIELD_PRESSURE, u::PASCAL),
+    (FIELD_SDF, u::METRE),
 ];
+
+// Result field names. The four that existed before the result-field table keep their
+// unit-suffixed names; the others use the plain contract names.
+pub const FIELD_VON_MISES: &str = "von_mises_pa";
+pub const FIELD_DISPLACEMENT: &str = "displacement";
+pub const FIELD_DISPLACEMENT_MAGNITUDE: &str = "displacement_magnitude";
+pub const FIELD_SAFETY_FACTOR: &str = "safety_factor";
+/// Template name; the concrete fields are [`MODE_SHAPE_PREFIX`] followed by the 1-based mode.
+pub const FIELD_MODE_SHAPE_TEMPLATE: &str = "mode_shape_<n>";
+pub const MODE_SHAPE_PREFIX: &str = "mode_shape_";
+pub const FIELD_TEMPERATURE: &str = "temperature_k";
+pub const FIELD_HEAT_FLUX_MAGNITUDE: &str = "heat_flux_magnitude";
+pub const FIELD_VELOCITY: &str = "velocity";
+pub const FIELD_VELOCITY_MAGNITUDE: &str = "velocity_mag_m_s";
+pub const FIELD_PRESSURE: &str = "pressure_pa";
+/// Geometry field (signed distance), served for every study; not a result.
+pub const FIELD_SDF: &str = "sdf_m";
+
+/// 1-based mode number of a concrete mode-shape field name (`mode_shape_3` -> `3`).
+pub fn mode_shape_index(field_name: &str) -> Option<usize> {
+    let n = field_name.strip_prefix(MODE_SHAPE_PREFIX)?;
+    if n.is_empty() || n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// Result fields of a physics: `(name, unit, kind, label, available)`.
+pub fn result_fields(physics: Physics) -> Vec<ResultFieldCapability> {
+    use ResultFieldKind::{Scalar, Vector};
+    let rows: &[(&str, &str, ResultFieldKind, &str, &str)] = match physics {
+        Physics::SolidMechanics => &[
+            (
+                FIELD_VON_MISES,
+                u::PASCAL,
+                Scalar,
+                "Von Mises stress",
+                "always",
+            ),
+            (
+                FIELD_DISPLACEMENT,
+                u::METRE,
+                Vector,
+                "Displacement",
+                "always",
+            ),
+            (
+                FIELD_DISPLACEMENT_MAGNITUDE,
+                u::METRE,
+                Scalar,
+                "Displacement magnitude",
+                "always",
+            ),
+            (
+                FIELD_SAFETY_FACTOR,
+                u::DIMENSIONLESS,
+                Scalar,
+                "Safety factor against yield",
+                "only when the solid material has a yield strength",
+            ),
+            (
+                FIELD_MODE_SHAPE_TEMPLATE,
+                u::DIMENSIONLESS,
+                Vector,
+                "Mode shape (largest displacement scaled to 1)",
+                "one per mode computed with the solve option modal_modes > 0; each mode's convergence is in the solve summary",
+            ),
+        ],
+        Physics::HeatTransfer => &[
+            (
+                FIELD_TEMPERATURE,
+                u::KELVIN,
+                Scalar,
+                "Temperature",
+                "always",
+            ),
+            (
+                FIELD_HEAT_FLUX_MAGNITUDE,
+                u::WATT_PER_SQUARE_METRE,
+                Scalar,
+                "Heat flux magnitude",
+                "always",
+            ),
+        ],
+        Physics::FluidFlow => &[
+            (
+                FIELD_VELOCITY,
+                u::METRE_PER_SECOND,
+                Vector,
+                "Velocity",
+                "always",
+            ),
+            (
+                FIELD_VELOCITY_MAGNITUDE,
+                u::METRE_PER_SECOND,
+                Scalar,
+                "Velocity magnitude",
+                "always",
+            ),
+            (FIELD_PRESSURE, u::PASCAL, Scalar, "Pressure", "always"),
+        ],
+        Physics::ConjugateHeatTransfer => &[
+            (
+                FIELD_TEMPERATURE,
+                u::KELVIN,
+                Scalar,
+                "Temperature",
+                "always",
+            ),
+            (
+                FIELD_VELOCITY,
+                u::METRE_PER_SECOND,
+                Vector,
+                "Velocity",
+                "always",
+            ),
+            (
+                FIELD_VELOCITY_MAGNITUDE,
+                u::METRE_PER_SECOND,
+                Scalar,
+                "Velocity magnitude",
+                "always",
+            ),
+            (FIELD_PRESSURE, u::PASCAL, Scalar, "Pressure", "always"),
+        ],
+    };
+    rows.iter()
+        .map(
+            |&(name, unit, kind, label, available)| ResultFieldCapability {
+                name: name.to_string(),
+                unit: unit.to_string(),
+                kind,
+                label: label.to_string(),
+                available: available.to_string(),
+            },
+        )
+        .collect()
+}
 
 /// SI unit of `Hotspot.value_si` for a hotspot `quantity`, or `None` for an unknown quantity.
 pub fn hotspot_quantity_unit(quantity: &str) -> Option<&'static str> {
@@ -176,9 +359,14 @@ pub fn hotspot_quantity_unit(quantity: &str) -> Option<&'static str> {
 
 /// SI unit of a volumetric field by name, or `None` for an unknown field.
 pub fn field_unit(field_name: &str) -> Option<&'static str> {
+    let key = if mode_shape_index(field_name).is_some() {
+        FIELD_MODE_SHAPE_TEMPLATE
+    } else {
+        field_name
+    };
     FIELD_UNITS
         .iter()
-        .find(|(f, _)| *f == field_name)
+        .find(|(f, _)| *f == key)
         .map(|(_, unit)| *unit)
 }
 
@@ -301,6 +489,7 @@ pub fn capabilities() -> Capabilities {
                     required_properties: props.iter().map(|p| p.to_string()).collect(),
                 })
                 .collect(),
+            result_fields: result_fields(physics),
         })
         .collect();
 
@@ -398,6 +587,10 @@ pub fn capabilities() -> Capabilities {
             qu("fluid_viscosity_ratio", u::DIMENSIONLESS),
             qu("fluid_physical_reynolds", u::DIMENSIONLESS),
             qu("fluid_effective_reynolds", u::DIMENSIONLESS),
+            qu("modes.frequency_hz", u::HERTZ),
+            qu("modes.residual", u::DIMENSIONLESS),
+            qu("reaction_force_n", u::NEWTON),
+            qu("applied_force_n", u::NEWTON),
             qu("interpreted_features.resolved_area_m2", u::SQUARE_METRE),
             qu("interpreted_features.targets.area_m2", u::SQUARE_METRE),
             qu(
@@ -431,6 +624,8 @@ pub fn capabilities() -> Capabilities {
             qu("temperature_k", u::KELVIN),
             qu("velocity_m_s", u::METRE_PER_SECOND),
             qu("pressure_pa", u::PASCAL),
+            qu("heat_flux_w_m2", u::WATT_PER_SQUARE_METRE),
+            qu("fields.value", "the unit given in the same `fields` row"),
             qu("voxel_count", u::DIMENSIONLESS),
             qu("max_von_mises_pa", u::PASCAL),
             qu("avg_temperature_k", u::KELVIN),
@@ -629,6 +824,66 @@ mod tests {
     }
 
     #[test]
+    fn every_physics_lists_its_result_fields_with_units_kinds_and_labels() {
+        let caps = capabilities();
+        let names = |p: Physics| -> Vec<String> {
+            caps.physics
+                .iter()
+                .find(|pc| pc.physics == p)
+                .unwrap()
+                .result_fields
+                .iter()
+                .map(|f| f.name.clone())
+                .collect()
+        };
+        assert_eq!(
+            names(Physics::SolidMechanics),
+            [
+                "von_mises_pa",
+                "displacement",
+                "displacement_magnitude",
+                "safety_factor",
+                "mode_shape_<n>"
+            ]
+        );
+        assert_eq!(
+            names(Physics::HeatTransfer),
+            ["temperature_k", "heat_flux_magnitude"]
+        );
+        assert_eq!(
+            names(Physics::FluidFlow),
+            ["velocity", "velocity_mag_m_s", "pressure_pa"]
+        );
+        assert_eq!(
+            names(Physics::ConjugateHeatTransfer),
+            [
+                "temperature_k",
+                "velocity",
+                "velocity_mag_m_s",
+                "pressure_pa"
+            ]
+        );
+        for pc in &caps.physics {
+            for f in &pc.result_fields {
+                assert!(!f.label.is_empty() && !f.available.is_empty());
+                // The unit table and the per-physics table never disagree.
+                assert_eq!(
+                    field_unit(&f.name.replace("<n>", "1")),
+                    Some(f.unit.as_str())
+                );
+            }
+        }
+        let v = serde_json::to_value(&caps).unwrap();
+        let disp = &v["physics"][0]["result_fields"][1];
+        assert_eq!(disp["name"], "displacement");
+        assert_eq!(disp["unit"], "m");
+        assert_eq!(disp["kind"], "vector");
+        assert_eq!(disp["label"], "Displacement");
+        assert_eq!(v["physics"][0]["result_fields"][0]["kind"], "scalar");
+        assert_eq!(ResultFieldKind::Vector.components(), 3);
+    }
+
+    #[test]
     fn names_units_and_json_shape_are_stable() {
         for p in Physics::ALL {
             assert_eq!(serde_json::to_value(p).unwrap(), p.as_str());
@@ -699,6 +954,10 @@ mod tests {
         let back: Capabilities = serde_json::from_value(v).unwrap();
         assert_eq!(back, caps);
         assert_eq!(hotspot_quantity_unit("von_mises_pa"), Some("Pa"));
+        assert_eq!(field_unit("mode_shape_3"), Some("1"));
+        assert_eq!(field_unit("mode_shape_0"), None);
+        assert_eq!(field_unit("mode_shape_x"), None);
+        assert_eq!(mode_shape_index("mode_shape_12"), Some(12));
         assert_eq!(field_unit("temperature_k"), Some("K"));
         assert_eq!(estimate_unit("pressure_drop_pa"), Some("Pa"));
         assert_eq!(estimate_unit("nope"), None);

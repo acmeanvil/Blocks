@@ -28,7 +28,7 @@ use crate::gmg::{
     SOLID_V_MIN, SolidHierarchy, StructuralEvidence, StructuralResult, ensure_finite_stresses,
 };
 use crate::model::StructuralProblem;
-use crate::stress::StressRecovery;
+use crate::stress::{RecoveredStress, StressRecovery};
 
 /// Minimum cut-cell volume fraction included in AgFEM exact-volume integration.
 pub const AGFEM_V_MIN: f32 = 0.05;
@@ -502,7 +502,14 @@ impl AgfemStructuralSolver {
             .reduce(|| 0.0f64, f64::max);
 
         ensure_finite_f32("AgFEM displacement field", &u_final)?;
-        let (element_stresses, peak_vm_pa, hotspots) = StressRecovery::recover(
+        let RecoveredStress {
+            element_stresses,
+            nodal_stress_pa,
+            nodal_von_mises_pa,
+            peak_von_mises_pa: peak_vm_pa,
+            hotspots,
+            recovery_error_pct,
+        } = StressRecovery::recover(
             grid,
             root_level,
             &hier.elem_region_tags,
@@ -510,6 +517,7 @@ impl AgfemStructuralSolver {
             problem.top_k_hotspots,
         );
         ensure_finite_stresses(&element_stresses)?;
+        ensure_finite_f32("recovered nodal von Mises stress", &nodal_von_mises_pa)?;
 
         let coarse_fallback = hier.coarse_fallback_flag();
         let coarse_solver_fallback = coarse_fallback.is_some();
@@ -537,7 +545,12 @@ impl AgfemStructuralSolver {
             node_grid_coords: root_level.node_coords.clone(),
             max_displacement_m: max_disp,
             element_stresses,
+            nodal_stress_pa,
+            nodal_von_mises_pa,
             peak_von_mises_pa: peak_vm_pa,
+            stress_recovery_error_pct: recovery_error_pct,
+            applied_force_n: hier.applied_force_n,
+            reaction_force_n: None,
             min_safety_factor,
             hotspots,
             iterations: total_iters,
@@ -617,6 +630,7 @@ where
 
     for iter in 1..=max_iters {
         check_cancelled(cancel, "AgFEM PCG iteration")?;
+        blocks_core::progress::report("agfem_pcg", iter - 1, Some(max_iters), Some(rel_res));
         iters = iter;
         apply_agfem(&p, &mut ap);
         let pap = dot(&p, &ap);

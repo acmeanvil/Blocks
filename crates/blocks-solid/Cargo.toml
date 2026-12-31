@@ -2,6 +2,7 @@
 name = "blocks-solid"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "Track A (M2-A): Statically condensed Incompatible-Modes Q1 (C3D8I) matrix-free Structural GMG, SPR stress recovery, and LOBPCG modal preview"

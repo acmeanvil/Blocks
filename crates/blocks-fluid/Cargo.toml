@@ -2,6 +2,7 @@
 name = "blocks-fluid"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "Track B (M1-B): D3Q19 AA-pattern TRT + Smagorinsky LES LBM fluid solver with SDF Bouzidi curved walls on wgpu and CPU"

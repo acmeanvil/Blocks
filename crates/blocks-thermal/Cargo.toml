@@ -2,6 +2,7 @@
 name = "blocks-thermal"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "Track A (M1-A): Matrix-free Thermal GMG solver with exact SDF surface-area Robin/flux/Dirichlet BCs on wgpu and CPU"

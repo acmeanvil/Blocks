@@ -443,3 +443,103 @@ fn help_describes_the_study_bundle_and_not_a_puzzle_handoff() {
     assert!(!help.to_lowercase().contains("handoff"), "{help}");
     assert!(!help.contains("ADR 0101"), "{help}");
 }
+
+#[test]
+fn solve_exports_every_result_field_with_units_and_the_file_reads_back() {
+    let dir = unique_dir("results");
+    let study = dir.join("study.json");
+    std::fs::write(
+        &study,
+        json!({
+            "geometry": { "name": "beam", "source": { "kind": "box", "min_m": [0.0, 0.0, 0.0], "max_m": [0.1, 0.01, 0.01] } },
+            "study": {
+                "name": "cli_cantilever",
+                "physics": "solid_mechanics",
+                "solid_material": "structural_steel",
+                "features": [
+                    { "id": "fix", "type": "fixed", "targets": ["x_min"], "values": {} },
+                    { "id": "load", "type": "force", "targets": ["x_max"], "values": { "y": -500.0 } }
+                ],
+                "settings": { "voxel_size_m": 0.0025 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out_dir = dir.join("res");
+    let run = || {
+        blocks()
+            .arg("solve")
+            .arg(&study)
+            .arg("--export-results")
+            .arg(&out_dir)
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let listed: Vec<(String, String, u64)> = report["result_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap().to_string(),
+                f["unit"].as_str().unwrap().to_string(),
+                f["components"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        listed
+            .iter()
+            .any(|(n, u, _)| n == "von_mises_pa" && u == "Pa")
+    );
+
+    // Read the file back: every listed field is there with its unit and one value per voxel.
+    let vti = blocksd::fields::read_results_vti(&out_dir.join("results.vti")).unwrap();
+    let written: Vec<(String, String, u64)> = vti
+        .arrays
+        .iter()
+        .map(|a| (a.name.clone(), a.unit.clone(), a.components as u64))
+        .collect();
+    assert_eq!(written, listed);
+    let cells: usize = vti.grid.dims.iter().map(|d| *d as usize).product();
+    for a in &vti.arrays {
+        assert_eq!(a.values.len(), cells * a.components);
+    }
+    // The peak of the exported stress field is the peak the index reports.
+    let vm = vti
+        .arrays
+        .iter()
+        .find(|a| a.name == "von_mises_pa")
+        .unwrap();
+    let peak = vm.values.iter().fold(0.0f32, |m, v| m.max(*v));
+    assert!(peak > 0.0);
+    let index: Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("results.json")).unwrap())
+            .unwrap();
+    assert_eq!(index["fields"][0]["max"].as_f64().unwrap(), f64::from(peak));
+    assert_eq!(report["results"]["fields"], index["fields"]);
+
+    // A second run does not silently replace the files.
+    let again = run();
+    assert_eq!(again.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already exists"));
+    let forced = blocks()
+        .arg("solve")
+        .arg(&study)
+        .arg("--export-results")
+        .arg(&out_dir)
+        .arg("--overwrite-export")
+        .output()
+        .unwrap();
+    assert_eq!(forced.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

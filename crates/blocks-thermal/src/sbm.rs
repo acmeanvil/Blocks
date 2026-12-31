@@ -602,6 +602,7 @@ fn solve_uncut_spd_pcg(
 
     for iter in 1..=max_iters {
         check_cancelled(cancel, "SBM PCG iteration")?;
+        blocks_core::progress::report("thermal_sbm_pcg", iter - 1, Some(max_iters), Some(rel_res));
         iters = iter;
         apply(&p, &mut ap);
         let pap = dot(&p, &ap);

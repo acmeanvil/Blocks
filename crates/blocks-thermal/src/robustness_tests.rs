@@ -390,3 +390,73 @@ fn sbm_without_a_dirichlet_boundary_is_ill_posed_instead_of_starting_from_300k()
         res.convective_heat_loss_w
     );
 }
+
+/// N-22: a steady solve must conserve heat (what enters at the fixed-temperature face leaves
+/// by convection). With temperatures near 300 K and a 0.02 K difference across the part, the
+/// `f32` accumulation cannot resolve the field (one `f32` step at 300 K is 3e-5 K) and the two
+/// heat flows disagree, although its recurrence residual claims convergence; the `f64` outer
+/// loop balances them.
+#[test]
+fn n22_small_temperature_difference_conserves_heat_only_with_the_f64_outer_loop() {
+    let (_, grid) = slab(0.048, 0.001);
+    let mut prob = two_temperature_problem();
+    prob.bcs = vec![
+        ThermalBc::Temperature {
+            region_id: Some(Z_MIN),
+            temp_k: 300.02,
+        },
+        ThermalBc::Convection {
+            region_id: Some(Z_MAX),
+            h_w_m2k: 2000.0,
+            t_inf_k: 300.0,
+        },
+    ];
+    prob.relative_tolerance = 1e-10;
+    prob.max_iterations = 300;
+
+    let imbalance = |r: &crate::gmg::ThermalResult| {
+        (r.dirichlet_heat_in_w - r.convective_heat_loss_w).abs() / r.dirichlet_heat_in_w.abs()
+    };
+    let legacy = ThermalSolver::solve_legacy_f32_accumulation(&grid, &prob).unwrap();
+    let now = ThermalSolver::solve(&grid, &prob, None, None, None).unwrap();
+    // The problem is linear: the same part with a 100 K difference (which f32 resolves) must
+    // carry 5000 times the heat.
+    let mut big = prob.clone();
+    big.bcs[0] = ThermalBc::Temperature {
+        region_id: Some(Z_MIN),
+        temp_k: 400.0,
+    };
+    let q_exact = ThermalSolver::solve(&grid, &big, None, None, None)
+        .unwrap()
+        .convective_heat_loss_w
+        * (0.02 / 100.0);
+    eprintln!(
+        "N-22 f32 accumulation: Q_in={:.6e} W Q_out={:.6e} W imbalance={:.2e} rel_res={:.1e} converged={}; f64 outer loop: Q_in={:.6e} W Q_out={:.6e} W imbalance={:.2e} rel_res={:.1e} converged={}; scaled from the 100 K solve Q={q_exact:.6e} W",
+        legacy.dirichlet_heat_in_w,
+        legacy.convective_heat_loss_w,
+        imbalance(&legacy),
+        legacy.relative_residual,
+        legacy.converged,
+        now.dirichlet_heat_in_w,
+        now.convective_heat_loss_w,
+        imbalance(&now),
+        now.relative_residual,
+        now.converged,
+    );
+    assert!(now.converged && now.relative_residual <= 1e-10);
+    assert!(
+        imbalance(&now) < 1e-6,
+        "f64: imbalance {:.2e}",
+        imbalance(&now)
+    );
+    assert!(
+        (now.convective_heat_loss_w - q_exact).abs() < 1e-4 * q_exact,
+        "f64: Q {} vs {q_exact}",
+        now.convective_heat_loss_w
+    );
+    assert!(
+        imbalance(&legacy) > 1e-3,
+        "the f32 accumulation is expected to lose the heat balance (got {:.2e})",
+        imbalance(&legacy)
+    );
+}

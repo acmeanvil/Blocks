@@ -214,6 +214,89 @@ pub fn two_level_structural_estimate(
     })
 }
 
+/// Mesh-convergence evidence for natural frequencies: the same modal problem solved on the
+/// `2h` grid, compared mode by mode (in ascending order) with the `h` result.
+#[derive(Clone, Debug)]
+pub struct TwoLevelModalEstimate {
+    pub fine_voxel_size_m: f32,
+    pub coarse_voxel_size_m: f32,
+    pub coarse_frequencies_hz: Vec<f64>,
+    /// `100 |f_h - f_2h| / f_h` per mode. Modes are paired by rank, so where two modes are
+    /// close in frequency and swap order between the grids the figure compares different
+    /// shapes; it is then larger than the true change, never smaller than the pairing allows.
+    pub frequency_change_pct: Vec<f32>,
+    pub solve_time_ms: f64,
+}
+
+impl TwoLevelModalEstimate {
+    /// Largest per-mode change, as the primary-field uncertainty of a modal result.
+    pub fn uncertainty(&self) -> EstimatedUncertainty {
+        EstimatedUncertainty {
+            primary_field_pct: self
+                .frequency_change_pct
+                .iter()
+                .copied()
+                .fold(None, |w: Option<f32>, p| Some(w.map_or(p, |w| w.max(p)))),
+            peak_gradient_pct: None,
+            method: METHOD_TWO_LEVEL_2H.into(),
+        }
+    }
+}
+
+/// Run the `2h` modal comparison. Errors: a fine mode is unconverged, the `2h` grid cannot
+/// carry the model, a `2h` mode is unconverged, cancellation.
+pub fn two_level_modal_estimate(
+    source: &dyn GeometrySource,
+    fine_grid: &BrickGrid,
+    problem: &StructuralProblem,
+    fine: &crate::modal::ModalResult,
+    cancel: Option<&AtomicBool>,
+) -> Result<TwoLevelModalEstimate> {
+    let t0 = Instant::now();
+    if !fine.converged {
+        return Err(BlocksError::SolverFailure(
+            "two-level modal estimate: not every fine-grid mode converged, there is nothing to estimate".into(),
+        ));
+    }
+    check_cancelled(cancel, "before the 2h modal comparison solve")?;
+    let coarse_h = 2.0 * fine_grid.voxel_size;
+    let coarse_grid = match fine_grid.mode {
+        DomainMode::SolidOnly => BrickGrid::build(source, coarse_h, DomainMode::SolidOnly)?,
+        DomainMode::SolidAndFluid { .. } => {
+            return Err(BlocksError::InvalidParameter(
+                "two-level modal estimate needs a solid-only grid".into(),
+            ));
+        }
+    };
+    let coarse = crate::modal::ModalSolver::solve_cancellable(
+        &coarse_grid,
+        problem,
+        fine.modes.len(),
+        None,
+        cancel,
+    )?;
+    if !coarse.converged {
+        return Err(BlocksError::SolverFailure(
+            "two-level modal estimate: the 2h modal solve did not converge".into(),
+        ));
+    }
+    let mut change = Vec::with_capacity(fine.modes.len());
+    for (f, c) in fine.modes.iter().zip(&coarse.modes) {
+        change.push(relative_change_pct(
+            "natural frequency",
+            f.frequency_hz,
+            c.frequency_hz,
+        )?);
+    }
+    Ok(TwoLevelModalEstimate {
+        fine_voxel_size_m: fine_grid.voxel_size,
+        coarse_voxel_size_m: coarse_h,
+        coarse_frequencies_hz: coarse.modes.iter().map(|m| m.frequency_hz).collect(),
+        frequency_change_pct: change,
+        solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

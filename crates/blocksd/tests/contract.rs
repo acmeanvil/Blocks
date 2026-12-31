@@ -783,3 +783,50 @@ fn ipc_refuses_to_unlink_a_live_socket_and_caps_line_length() {
     assert_eq!(v2["id"], 2);
     drop(srv);
 }
+
+/// A face-tagged Sprint mesh loaded as an ordinary geometry source (`source.kind =
+/// "sprint_mesh"`) through `/v1/rpc`, then configured against its entity refs and solved.
+///
+/// The integer keys of `face_id_to_entity_ref` arrive as JSON strings and must parse even
+/// though the payload sits inside the internally tagged `GeometrySourceSpec`.
+#[test]
+fn a_face_tagged_sprint_mesh_loads_through_rpc_and_solves() {
+    let st = state();
+    let srv = http(&st);
+    let mesh = sprint_body()["mesh"].clone();
+    assert!(mesh["face_id_to_entity_ref"]["1"].is_string());
+
+    let (status, loaded) = rpc(
+        srv.addr(),
+        "load_geometry",
+        json!({ "name": "sprint_part", "source": { "kind": "sprint_mesh", "payload": mesh } }),
+    );
+    assert_eq!(status, 200, "load_geometry failed: {loaded}");
+    let model = &loaded["result"];
+    let regions: Vec<&str> = model["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["entity_ref"].as_str())
+        .collect();
+    for face in ["b1:F01", "b1:F02"] {
+        assert!(regions.contains(&face), "{face} missing from {regions:?}");
+    }
+
+    let mut spec = cantilever_spec(model["model_id"].as_str().unwrap());
+    spec["spec"]["features"] = json!([
+        { "id": "fix", "type": "fixed", "targets": ["b1:F01"], "values": {} },
+        { "id": "load", "type": "force", "targets": ["b1:F02"], "values": { "y": -500.0 } }
+    ]);
+    let (status, study) = rpc(srv.addr(), "configure_study", spec);
+    assert_eq!(status, 200, "configure_study failed: {study}");
+    let (status, solved) = rpc(
+        srv.addr(),
+        "solve",
+        json!({ "study_id": study["result"]["study_id"] }),
+    );
+    assert_eq!(status, 200, "solve failed: {solved}");
+    let est = &solved["result"]["estimates"];
+    assert!(est["peak_von_mises_pa"].as_f64().unwrap() > 0.0);
+    assert!(est["max_displacement_m"].as_f64().unwrap() > 0.0);
+}

@@ -24,6 +24,13 @@ pub struct ThermalSystemData {
     pub diag_bc: Vec<f32>,
     /// Right-hand side vector `b` [W].
     pub rhs: Vec<f32>,
+    /// `diag_bc` and `rhs` before rounding to `f32` (N-22). A fixed-temperature row reads
+    /// `g (T_bc - T)`; with `g` rounded in one place and `g T_bc` in another the boundary
+    /// temperature is off by one `f32` step of `T_bc` (3e-5 K at 300 K), which is the whole
+    /// signal when the temperature differences in the part are small. The `f64` outer loop
+    /// uses this pair.
+    pub diag_bc_f64: Vec<f64>,
+    pub rhs_f64: Vec<f64>,
     /// Total system diagonal `A_ii` (internal conduction + `diag_bc`) for Jacobi / Chebyshev smoothing.
     pub diag_total: Vec<f32>,
     /// Active solid voxel mask (`1.0` if active else `0.0`), length = `num_bricks * 512`.
@@ -193,9 +200,13 @@ impl ThermalSystemData {
                 }
             }
         }
+        let mut diag_bc_f64 = vec![0.0f64; total];
+        let mut rhs_f64 = vec![0.0f64; total];
         for (i, &(d, r)) in acc.iter().enumerate() {
             diag_bc[i] = d as f32;
             rhs[i] = r as f32;
+            diag_bc_f64[i] = d;
+            rhs_f64[i] = r;
         }
         drop(acc);
 
@@ -251,6 +262,8 @@ impl ThermalSystemData {
             k_h,
             diag_bc,
             rhs,
+            diag_bc_f64,
+            rhs_f64,
             diag_total,
             active_vol,
             abs_normal,
@@ -322,6 +335,67 @@ impl ThermalSystemData {
                                 }
                             }
                             dst[li] = acc * k_h + self.diag_bc[gi] * xc;
+                        }
+                    }
+                }
+            });
+    }
+
+    /// `y = A * x` with the field, every sum and the boundary diagonal in `f64` (N-22). The
+    /// conduction coefficients are the `f32` values [`Self::apply_cpu`] uses. The outer Krylov loop works on this, because in
+    /// `f32` a row sum `g (x_c - x_n)` of temperatures near 300 K carries a relative error of
+    /// about `1e-7 * T / dT`, which stalls the residual long before a tight tolerance.
+    pub fn apply_cpu_f64(&self, grid: &BrickGrid, x: &[f64], y: &mut [f64]) {
+        let k_h = self.k_h as f64;
+        y.par_chunks_mut(BRICK_VOL)
+            .enumerate()
+            .for_each(|(bid, dst)| {
+                let adj = &grid.brick_adj[bid];
+                let mut tx_tile = [0.0f64; 1000];
+                let mut tv = [0.0f32; 1000];
+                let mut tn = [[0.0f32; 3]; 1000];
+                load_tile_field_and_geom(
+                    adj,
+                    x,
+                    &self.active_vol,
+                    &self.abs_normal,
+                    &mut tx_tile,
+                    &mut tv,
+                    &mut tn,
+                );
+                for lz in 0..BRICK_DIM {
+                    let tz = lz + 1;
+                    for ly in 0..BRICK_DIM {
+                        let ty = ly + 1;
+                        for lx in 0..BRICK_DIM {
+                            let tx = lx + 1;
+                            let li = local_index(lx, ly, lz);
+                            let gi = bid * BRICK_VOL + li;
+                            let ci = tile_index(tx, ty, tz);
+                            let vc = tv[ci];
+                            if vc <= 0.0 {
+                                dst[li] = 0.0;
+                                continue;
+                            }
+                            let xc = tx_tile[ci];
+                            let nc = tn[ci];
+                            let mut acc = 0.0f64;
+                            let nbrs = [
+                                (tile_index(tx - 1, ty, tz), 0usize),
+                                (tile_index(tx + 1, ty, tz), 0usize),
+                                (tile_index(tx, ty - 1, tz), 1usize),
+                                (tile_index(tx, ty + 1, tz), 1usize),
+                                (tile_index(tx, ty, tz - 1), 2usize),
+                                (tile_index(tx, ty, tz + 1), 2usize),
+                            ];
+                            for (ni, axis) in nbrs {
+                                let vn = tv[ni];
+                                if vn > 0.0 {
+                                    let g = face_conductance_factor(vc, nc[axis], vn, tn[ni][axis]);
+                                    acc += g as f64 * (xc - tx_tile[ni]);
+                                }
+                            }
+                            dst[li] = acc * k_h + self.diag_bc_f64[gi] * xc;
                         }
                     }
                 }
@@ -493,12 +567,12 @@ fn load_tile_geom(
     }
 }
 
-fn load_tile_field_and_geom(
+fn load_tile_field_and_geom<T: Copy>(
     adj: &[u32; 27],
-    x: &[f32],
+    x: &[T],
     active_vol: &[f32],
     abs_normal: &[[f32; 3]],
-    tx_tile: &mut [f32; 1000],
+    tx_tile: &mut [T; 1000],
     tv: &mut [f32; 1000],
     tn: &mut [[f32; 3]; 1000],
 ) {

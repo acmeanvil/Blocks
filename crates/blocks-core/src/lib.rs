@@ -8,12 +8,14 @@ pub mod ir;
 pub mod materials;
 pub mod math;
 pub mod numeric;
+pub mod progress;
 pub mod units;
 
 pub use capabilities::{
     CAPABILITIES_SCHEMA_VERSION, Capabilities, FeatureCapability, GeometrySourceCapability,
-    MaterialRequirement, PhysicsCapability, QuantityUnit, ResultUnits, SolverOptionCapability,
-    ValueCapability, capabilities, estimate_unit, field_unit, hotspot_quantity_unit,
+    MaterialRequirement, PhysicsCapability, QuantityUnit, ResultFieldCapability, ResultFieldKind,
+    ResultUnits, SolverOptionCapability, ValueCapability, capabilities, estimate_unit, field_unit,
+    hotspot_quantity_unit, mode_shape_index, result_fields,
 };
 pub use confidence::{
     ConfidenceGrade, ConfidenceReport, EscalationAdvice, EstimatedUncertainty, FLAG_THIN_WALL,
@@ -34,3 +36,4 @@ pub use numeric::{
     check_cancelled, ensure_finite_f32, ensure_finite_f64, ensure_finite_scalar,
     ensure_finite_vec3, is_converged, is_unconverged,
 };
+pub use progress::SolveProgress;

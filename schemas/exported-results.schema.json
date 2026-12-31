@@ -1,0 +1,149 @@
+{
+  "$defs": {
+    "ExportedField": {
+      "description": "One exported field, with the range of the values written.",
+      "properties": {
+        "components": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/FieldKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "max": {
+          "description": "Largest such value (for a vector: largest magnitude).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "description": "Smallest value over the voxels that have one (for a vector: smallest magnitude), as\nthe field listing reports it; `null` when no voxel has a finite value. Voxels without\na value are written with the engine's fill value and do not count.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "unit": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "unit",
+        "kind",
+        "label",
+        "components"
+      ],
+      "type": "object"
+    },
+    "FieldGrid": {
+      "description": "Dense grid every field of one study is sampled on.",
+      "properties": {
+        "dims": {
+          "description": "Voxel counts along x, y, z.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "origin_m": {
+          "description": "Corner of voxel (0, 0, 0) in metres; its centre is half a voxel further in.",
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "voxel_size_m": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "dims",
+        "origin_m",
+        "voxel_size_m"
+      ],
+      "type": "object"
+    },
+    "FieldKind": {
+      "oneOf": [
+        {
+          "const": "scalar",
+          "description": "One value per voxel.",
+          "type": "string"
+        },
+        {
+          "const": "vector",
+          "description": "Three values (x, y, z) per voxel.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://blocks.invalid/schemas/v3/exported-results.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result of [`export_results`], and the content of `results.json`.",
+  "properties": {
+    "fields": {
+      "items": {
+        "$ref": "#/$defs/ExportedField"
+      },
+      "type": "array"
+    },
+    "format": {
+      "description": "Always `vti`.",
+      "type": "string"
+    },
+    "grid": {
+      "$ref": "#/$defs/FieldGrid"
+    },
+    "index_file": {
+      "description": "Absolute path of the JSON index (this document).",
+      "type": "string"
+    },
+    "out_dir": {
+      "description": "Absolute path of the directory written.",
+      "type": "string"
+    },
+    "physics": {
+      "type": "string"
+    },
+    "study_id": {
+      "type": "string"
+    },
+    "vti_file": {
+      "description": "Absolute path of the VTK XML ImageData file.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "study_id",
+    "physics",
+    "format",
+    "grid",
+    "fields",
+    "out_dir",
+    "vti_file",
+    "index_file"
+  ],
+  "title": "ExportedResults",
+  "type": "object",
+  "x-blocks-api-version": 3
+}

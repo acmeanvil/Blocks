@@ -1,9 +1,20 @@
 name: Release binaries
 
 # Builds the three shipped binaries (blocksd, blocks-mcp, blocks) in release mode for the two
-# supported targets and uploads them as workflow artifacts. It does not publish anything: no
-# GitHub Release is created, nothing is signed, and nothing is notarised (see the placeholder
-# step below). The recipe is the one documented in docs/operations.md, "Release build".
+# supported targets and uploads, per target:
+#
+#   blocks-<version>-<target>.tar.gz          the archive (binaries, licence, docs, schemas, SBOMs)
+#   blocks-<version>-<target>.tar.gz.sha256   its SHA-256, in `shasum -c` format
+#   blocks-<version>-<target>.cdx.json        CycloneDX 1.5 SBOM of all three binaries
+#   blocks-<version>-<target>.tar.gz.asc      detached GPG signature (Linux, only when signed)
+#
+# Signing is real and conditional. Each signing step runs only when its secrets are present;
+# when they are absent the step is skipped, the archive's BUILD-INFO.txt says "unsigned", and
+# the run summary says so. Nothing here reports a signature that was not made, and a signing
+# step that runs and fails fails the job. Secrets and procedure: docs/operations.md,
+# "Release artifacts and signing".
+#
+# It does not publish anything: no GitHub Release is created.
 
 on:
   push:
@@ -29,77 +40,194 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14 # Apple Silicon runner
+          # Apple Silicon runner. (`macos-14` is no longer offered: the first run of this
+          # workflow was refused with "The configuration 'macos-14-arm64-us-xl' is not
+          # supported".) The architecture check below still refuses a silent cross-build if
+          # the label ever points at an Intel image.
+          - os: macos-latest
             target: aarch64-apple-darwin
             machine: arm64
           - os: ubuntu-22.04 # x86_64 runner; glibc 2.35 is the oldest glibc the binary will run on
             target: x86_64-unknown-linux-gnu
             machine: x86_64
+    env:
+      TARGET: ${{ matrix.target }}
+      BIN_DIR: target/${{ matrix.target }}/release
+      # Presence of these decides whether the signing steps run. They are only compared with
+      # the empty string here; the values are passed to the steps that use them.
+      HAVE_APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
+      HAVE_APPLE_NOTARY: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 != '' && secrets.APPLE_NOTARY_KEY_ID != '' && secrets.APPLE_NOTARY_ISSUER_ID != '' }}
+      HAVE_GPG_SIGNING: ${{ secrets.RELEASE_GPG_PRIVATE_KEY != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
 
       - name: Check the runner architecture matches the target
         run: |
           got="$(uname -m)"
           if [ "$got" != "${{ matrix.machine }}" ]; then
-            echo "runner is $got but ${{ matrix.target }} needs ${{ matrix.machine }}; refusing to cross-build silently" >&2
+            echo "runner is $got but $TARGET needs ${{ matrix.machine }}; refusing to cross-build silently" >&2
             exit 1
           fi
 
-      # --locked: the committed Cargo.lock is the build.
-      - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p blocksd -p blocks-mcp -p blocks-cli
-
-      - name: Smoke-test the binaries
-        run: |
-          bin="target/${{ matrix.target }}/release"
-          "$bin/blocksd" --help
-          "$bin/blocks-mcp" --help
-          "$bin/blocks" --help
-          file "$bin/blocksd" "$bin/blocks-mcp" "$bin/blocks"
-
-      - name: Package
-        id: package
+      - name: Read the version
+        id: version
         run: |
           version="$(cargo metadata --no-deps --format-version 1 --locked \
             | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "blocksd"))')"
-          name="blocks-${version}-${{ matrix.target }}"
-          mkdir -p "dist/$name/docs"
-          cp "target/${{ matrix.target }}/release/blocksd" \
-             "target/${{ matrix.target }}/release/blocks-mcp" \
-             "target/${{ matrix.target }}/release/blocks" "dist/$name/"
-          cp LICENSE README.md "dist/$name/"
-          cp docs/operations.md "dist/$name/docs/"
-          cp -R schemas "dist/$name/schemas"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+          # A release tag must name the version that is actually built.
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match the workspace version ${version} (expected v${version})" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "name=blocks-${version}-${TARGET}" >> "$GITHUB_OUTPUT"
 
-      # PLACEHOLDER — macOS code signing and notarisation are NOT implemented.
-      # This step is skipped whenever the APPLE_NOTARY_KEY secret is absent, which is the case
-      # today: the uploaded macOS binaries are unsigned and un-notarised, and Gatekeeper will
-      # quarantine them if they are downloaded with a browser. If the secret is ever added, the
-      # step fails on purpose so that nobody mistakes an unsigned artifact for a notarised one;
-      # replace its body with real `codesign` + `xcrun notarytool submit --wait` calls first.
-      - name: "PLACEHOLDER: notarise macOS binaries (not implemented)"
-        if: ${{ runner.os == 'macOS' && env.APPLE_NOTARY_KEY != '' }}
-        env:
-          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+      # --locked: the committed Cargo.lock is the build.
+      - name: Build release binaries
+        run: cargo build --release --locked --target "$TARGET" -p blocksd -p blocks-mcp -p blocks-cli
+
+      - name: Smoke-test the binaries
         run: |
-          echo "APPLE_NOTARY_KEY is set, but signing/notarisation is a placeholder and does nothing." >&2
-          echo "Implement it in .github/workflows/release-binaries.yml before relying on it." >&2
-          exit 1
+          "$BIN_DIR/blocksd" --help
+          "$BIN_DIR/blocks-mcp" --help
+          "$BIN_DIR/blocks" --help
+          file "$BIN_DIR/blocksd" "$BIN_DIR/blocks-mcp" "$BIN_DIR/blocks"
 
-      - uses: actions/upload-artifact@v4
+      # ---- macOS: Developer ID code signing (only when the certificate secrets exist) ----
+      - name: Code-sign the macOS binaries
+        id: codesign
+        if: ${{ runner.os == 'macOS' && env.HAVE_APPLE_SIGNING == 'true' }}
+        env:
+          P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/blocks-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$P12_PASSWORD" \
+            -T /usr/bin/codesign -f pkcs12
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          for bin in blocksd blocks-mcp blocks; do
+            # Hardened runtime and a secure timestamp are both required for notarisation.
+            codesign --force --options runtime --timestamp --keychain "$keychain" \
+              --sign "$IDENTITY" "$BIN_DIR/$bin"
+            codesign --verify --strict --verbose=2 "$BIN_DIR/$bin"
+          done
+          # The signed binaries must still run.
+          "$BIN_DIR/blocksd" --help > /dev/null
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # ---- macOS: notarisation (only when signed and the notary key secrets exist) ----
+      - name: Notarise the macOS binaries
+        id: notarise
+        if: ${{ runner.os == 'macOS' && steps.codesign.outputs.signed == 'true' && env.HAVE_APPLE_NOTARY == 'true' }}
+        env:
+          NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/notary-key.p8"
+          echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$key"
+          # notarytool takes a zip, dmg or pkg; the zip is only the upload container.
+          upload="$RUNNER_TEMP/blocks-notarise.zip"
+          (cd "$BIN_DIR" && zip -q "$upload" blocksd blocks-mcp blocks)
+          xcrun notarytool submit "$upload" --key "$key" --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER_ID" --wait --output-format json | tee "$RUNNER_TEMP/notary.json"
+          rm -f "$key"
+          status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$RUNNER_TEMP/notary.json")"
+          if [ "$status" != "Accepted" ]; then
+            echo "notarisation was not accepted (status: ${status:-unknown})" >&2
+            exit 1
+          fi
+          # A bare Mach-O executable cannot carry a stapled ticket (stapling needs an app
+          # bundle, dmg or pkg), so Gatekeeper checks these binaries online on first run.
+          echo "notarised=true" >> "$GITHUB_OUTPUT"
+
+      - name: Remove the signing keychain
+        if: ${{ always() && runner.os == 'macOS' && env.HAVE_APPLE_SIGNING == 'true' }}
+        run: security delete-keychain "$RUNNER_TEMP/blocks-signing.keychain-db" || true
+
+      - name: Generate the SBOM
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # One CycloneDX document per binary, for exactly this target's dependency graph.
+          cargo cyclonedx --format json --spec-version 1.5 --describe binaries \
+            --target "$TARGET" --target-in-filename
+          mkdir -p dist/sbom
+          for pair in blocksd:blocksd blocks-mcp:blocks-mcp blocks-cli:blocks; do
+            crate="${pair%%:*}"; bin="${pair##*:}"
+            mv "crates/$crate/${bin}_bin_${TARGET}.cdx.json" "dist/sbom/${bin}.cdx.json"
+          done
+          # One merged document for the archive as a whole.
+          python3 .github/scripts/merge-sbom.py "$VERSION" "$TARGET" "dist/$NAME.cdx.json" dist/sbom/*.cdx.json
+
+      - name: Package
+        id: package
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGNED: ${{ steps.codesign.outputs.signed == 'true' }}
+          NOTARISED: ${{ steps.notarise.outputs.notarised == 'true' }}
+        run: .github/scripts/package-release.sh
+
+      # ---- Linux: detached GPG signature of the archive (only when the key secret exists) ----
+      - name: Sign the Linux archive with GPG
+        id: gpg
+        if: ${{ runner.os == 'Linux' && env.HAVE_GPG_SIGNING == 'true' }}
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+        run: .github/scripts/gpg-sign-archive.sh
+
+      - name: Summarise what was and was not signed
+        if: ${{ always() }}
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          CODESIGNED: ${{ steps.codesign.outputs.signed == 'true' }}
+          NOTARISED: ${{ steps.notarise.outputs.notarised == 'true' }}
+          GPG_SIGNED: ${{ steps.gpg.outputs.signed == 'true' }}
+          GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+        run: |
+          {
+            echo "### ${NAME:-build} ($TARGET)"
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              if [ "$CODESIGNED" = "true" ]; then echo "- Code signature: **Developer ID signed**"; else echo "- Code signature: **UNSIGNED** (APPLE_CERTIFICATE_P12_BASE64 / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY not all set)"; fi
+              if [ "$NOTARISED" = "true" ]; then echo "- Notarisation: **accepted by Apple**"; else echo "- Notarisation: **NOT NOTARISED** (needs a signed build and APPLE_NOTARY_KEY_P8_BASE64 / APPLE_NOTARY_KEY_ID / APPLE_NOTARY_ISSUER_ID); Gatekeeper will quarantine a browser download"; fi
+            else
+              if [ "$GPG_SIGNED" = "true" ]; then echo "- Archive signature: **GPG signed** by \`$GPG_FINGERPRINT\` (\`.tar.gz.asc\`)"; else echo "- Archive signature: **UNSIGNED** (RELEASE_GPG_PRIVATE_KEY not set); only the SHA-256 is published"; fi
+            fi
+            echo "- SBOM: CycloneDX 1.5, \`${NAME}.cdx.json\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.package.outputs.name }}
+          name: ${{ steps.version.outputs.name }}
+          # The .asc exists only for a GPG-signed Linux build; a missing path is not an error
+          # as long as the others are there.
           path: |
-            dist/${{ steps.package.outputs.name }}.tar.gz
-            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+            dist/${{ steps.version.outputs.name }}.tar.gz
+            dist/${{ steps.version.outputs.name }}.tar.gz.sha256
+            dist/${{ steps.version.outputs.name }}.tar.gz.asc
+            dist/${{ steps.version.outputs.name }}.cdx.json
           if-no-files-found: error

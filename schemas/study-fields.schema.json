@@ -1,0 +1,144 @@
+{
+  "$defs": {
+    "FieldGrid": {
+      "description": "Dense grid every field of one study is sampled on.",
+      "properties": {
+        "dims": {
+          "description": "Voxel counts along x, y, z.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "origin_m": {
+          "description": "Corner of voxel (0, 0, 0) in metres; its centre is half a voxel further in.",
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "voxel_size_m": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "dims",
+        "origin_m",
+        "voxel_size_m"
+      ],
+      "type": "object"
+    },
+    "FieldKind": {
+      "oneOf": [
+        {
+          "const": "scalar",
+          "description": "One value per voxel.",
+          "type": "string"
+        },
+        {
+          "const": "vector",
+          "description": "Three values (x, y, z) per voxel.",
+          "type": "string"
+        }
+      ]
+    },
+    "StudyField": {
+      "description": "One field that exists for a study.",
+      "properties": {
+        "components": {
+          "description": "Values per voxel: 1 for a scalar, 3 for a vector.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/FieldKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "max": {
+          "description": "Largest such value; `null` when no voxel has a finite value.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "description": "Smallest value over the voxels that have one (of the magnitude, for a vector);\n`null` when no voxel has a finite value.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "unit": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "unit",
+        "kind",
+        "label",
+        "components"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://blocks.invalid/schemas/v3/study-fields.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of `GET /v1/fields/<study_id>` (RPC `list_fields`).",
+  "properties": {
+    "encoding": {
+      "description": "Layout of the binary field route: always [`FIELD_ENCODING`].",
+      "type": "string"
+    },
+    "fields": {
+      "description": "Fields that exist for this study; each is served by `GET /v1/fields/<study_id>/<name>`.",
+      "items": {
+        "$ref": "#/$defs/StudyField"
+      },
+      "type": "array"
+    },
+    "grid": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FieldGrid"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`null` when the study has no result field."
+    },
+    "physics": {
+      "description": "Physics tag of the study (`solid_mechanics`, `heat_transfer`, `fluid_flow`,\n`conjugate_heat_transfer`).",
+      "type": "string"
+    },
+    "study_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "study_id",
+    "physics",
+    "fields",
+    "encoding"
+  ],
+  "title": "StudyFields",
+  "type": "object",
+  "x-blocks-api-version": 3
+}

@@ -2,6 +2,7 @@
 name = "blocks-geometry"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "Unified GeometrySource trait: Fidget SDF/Rhai and face-tagged Mesh-to-SDF (Sprint/STL/3MF)"

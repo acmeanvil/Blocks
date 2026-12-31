@@ -27,7 +27,8 @@
 //! | `POST /v1/rpc` | JSON-RPC 2.0 (HTTP status mirrors the outcome) |
 //! | `POST /v1/sprint/verify` | synchronous Sprint verify; an optional `client_job_id` makes it cancellable through the job routes while the call is open |
 //! | `DELETE /v1/studies/<id>`, `DELETE /v1/models/<id>` | free a study, or a model and its studies |
-//! | `GET /v1/fields/<study_id>/<field>` | binary little-endian `f32` field |
+//! | `GET /v1/fields/<study_id>` | which result fields exist for a solved study, with unit, kind and grid |
+//! | `GET /v1/fields/<study_id>/<field>` | binary little-endian `f32` field (x fastest; vectors interleaved xyz; `X-Blocks-*` headers carry unit, kind, components, dims, origin, voxel size) |
 //! | `POST /v1/jobs` | submit `{method, params}` -> `202 {job_id}` |
 //! | `GET /v1/jobs` | list jobs |
 //! | `GET /v1/jobs/<id>` | job status |
@@ -870,11 +871,20 @@ fn serve<R: BufRead>(
         ("GET", p) if p.starts_with("/v1/fields/") => {
             let rest = &p["/v1/fields/".len()..];
             let Some((study_raw, field_raw)) = rest.split_once('/') else {
-                return Err(refuse(
-                    404,
-                    "route_not_found",
-                    "use /v1/fields/<study_id>/<field_name>",
-                ));
+                // `/v1/fields/<study_id>`: which fields exist for the study.
+                let Some(study_id) = percent_decode(rest).filter(|s| !s.is_empty()) else {
+                    return Err(refuse(
+                        404,
+                        "route_not_found",
+                        "use /v1/fields/<study_id> or /v1/fields/<study_id>/<field_name>",
+                    ));
+                };
+                return Ok(
+                    match state.call("list_fields", json!({ "study_id": study_id })) {
+                        Ok(v) => write_json(writer, 200, &v),
+                        Err(f) => write_failure(writer, &f),
+                    },
+                );
             };
             let (Some(study_id), Some(field_name)) =
                 (percent_decode(study_raw), percent_decode(field_raw))
@@ -887,6 +897,16 @@ fn serve<R: BufRead>(
             };
             Ok(match state.extract_field(&study_id, &field_name) {
                 Ok(fb) => {
+                    // Only scalars and 3-vectors have a defined layout on this route.
+                    let Some(kind) = crate::fields::FieldKind::of_components(fb.components) else {
+                        return Ok(write_failure(
+                            writer,
+                            &RpcFailure::internal(format!(
+                                "field '{}' has {} components per voxel; only 1 and 3 can be served",
+                                fb.field_name, fb.components
+                            )),
+                        ));
+                    };
                     let raw: &[u8] = bytemuck::cast_slice(&fb.data);
                     let header = format!(
                         "HTTP/1.1 200 OK\r\n\
@@ -898,6 +918,8 @@ fn serve<R: BufRead>(
                          X-Blocks-Origin: {},{},{}\r\n\
                          X-Blocks-Voxel-Size: {}\r\n\
                          X-Blocks-Components: {}\r\n\
+                         X-Blocks-Kind: {}\r\n\
+                         X-Blocks-Encoding: {}\r\n\
                          X-Content-Type-Options: nosniff\r\n\
                          Cache-Control: no-store\r\n\
                          Connection: close\r\n\r\n",
@@ -911,7 +933,9 @@ fn serve<R: BufRead>(
                         fb.origin_m[1],
                         fb.origin_m[2],
                         fb.voxel_size_m,
-                        fb.components
+                        fb.components,
+                        kind.as_str(),
+                        crate::fields::FIELD_ENCODING
                     );
                     let _ = writer.write_all(header.as_bytes());
                     let _ = writer.write_all(raw);

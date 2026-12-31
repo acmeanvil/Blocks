@@ -588,6 +588,12 @@ impl EnergyGmgHierarchy {
 
         for iter in 1..=max_iters {
             check_cancelled(cancel, "CHT energy BiCGSTAB iteration")?;
+            blocks_core::progress::report(
+                "cht_energy_bicgstab",
+                iter - 1,
+                Some(max_iters),
+                Some(rel_res),
+            );
             iters = iter;
             let rho = dot64(&r_hat, &r);
             if !rho.is_finite() {

@@ -64,9 +64,11 @@ token file, workspace roots, logs, metrics and troubleshooting.
 
 **HTTP routes:** `GET /v1/live`, `GET /v1/health`, `GET /v1/capabilities`, `GET /v1/metrics`,
 `POST /v1/rpc` (JSON-RPC), `POST /v1/sprint/verify`, `DELETE /v1/studies/<id>`,
-`DELETE /v1/models/<id>`, `GET /v1/fields/<study_id>/<field>`, and the job API
+`DELETE /v1/models/<id>`, `GET /v1/fields/<study_id>` (which result fields a study has),
+`GET /v1/fields/<study_id>/<field>` (one field as raw `f32`), and the job API
 `POST /v1/jobs` → `GET /v1/jobs/<id>` → `GET /v1/jobs/<id>/result?wait_ms=N` /
-`POST /v1/jobs/<id>/cancel`.
+`POST /v1/jobs/<id>/cancel`. `POST /v1/jobs` accepts an optional `client_job_id`, so the
+client can choose the id it polls and cancels by.
 
 - `GET /v1/capabilities` is the single table of what the engine accepts (physics, features, value
   keys and units, solver options, geometry sources, the Sprint manifest vocabulary). Build client
@@ -77,13 +79,24 @@ token file, workspace roots, logs, metrics and troubleshooting.
 - Errors are JSON `{"error_code", "message", ...}` with a matching HTTP status. Branch on
   `error_code`. The table is in
   [the specification, §9.6](docs/06-architecture-specification.md#96-errors).
-- JSON Schemas for the verify request, verify response and error body are generated from the Rust
-  types into [`schemas/`](schemas/); `cargo test -p blocksd --test schemas` fails when they are
-  stale.
+- **Result fields.** `/v1/capabilities` lists `result_fields` (name, unit, scalar or vector,
+  label) per physics; read field names from there. Every listed field (stress, displacement,
+  safety factor, mode shapes, temperature, heat flux, velocity, pressure) is served as a volume
+  when the study has it; vectors are three interleaved components per voxel. Probe returns every field at a point with its
+  unit. `export_results` (RPC), `blocks_export_results` (MCP) and
+  `blocks solve <file> --export-results <dir>` (CLI) write all fields of a study to a VTK
+  ImageData file with units recorded. Encoding and the list of fields served today:
+  [specification §9.8](docs/06-architecture-specification.md#98-result-fields).
+- **Job progress.** Job status carries `progress: {phase, iteration, max_iterations, residual,
+  fraction}`; a number the solver did not report is `null`, never estimated.
+- JSON Schemas for the verify request and response, error body, job status, result fields, field
+  listing and results export are generated from the Rust types into [`schemas/`](schemas/);
+  `cargo test -p blocksd --test schemas` fails when they are stale.
 
 **MCP tools:** `blocks_capabilities`, `blocks_load_geometry`, `blocks_configure_study`,
 `blocks_solve` (progress notifications, cancellable), `blocks_cancel`, `blocks_probe`,
-`blocks_compare`, `blocks_drop_study`, `blocks_export_study_bundle`.
+`blocks_list_fields`, `blocks_compare`, `blocks_drop_study`, `blocks_export_study_bundle`,
+`blocks_export_results`. Every tool declares typed input and output schemas.
 
 ## Getting a design into Puzzle
 
@@ -109,7 +122,10 @@ the importer will not be built.
 - **Results are evicted** least-recently-used when the session exceeds its memory budget; an
   evicted study answers `not_solved`. Models and studies otherwise live until dropped or the
   daemon exits (idle timeout 15 min by default).
-- **No progress percentage**, only elapsed time.
+- **A completion percentage exists only for fluid time stepping.** A running solve reports its
+  phase, iteration and residual; `fraction` is `null` for every loop without a fixed step count.
+- **Release binaries are unsigned** unless the signing secrets are configured
+  ([operations §12](docs/operations.md#12-release-artifacts-and-signing)).
 - **macOS and Linux only.** `blocksd` refuses to compile elsewhere.
 
 Everything an earlier specification promised that does not exist is listed in
@@ -123,7 +139,8 @@ Everything an earlier specification promised that does not exist is listed in
   code does today: process model, authentication, job API, limits, error codes, capabilities, what
   each solver does and its measured accuracy on the in-repo benchmarks, memory per voxel, and a
   dated list of what is not implemented.
-- **[Operations](docs/operations.md)** — running and troubleshooting the daemon; release builds.
+- **[Operations](docs/operations.md)** — running and troubleshooting the daemon; result export;
+  release archives, SBOM and signing; CI.
 
 ## Open-Source Voxel Solver Landscape Survey
 

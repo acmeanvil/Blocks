@@ -1,0 +1,157 @@
+{
+  "$defs": {
+    "JobProgress": {
+      "description": "What a running job last said about how far it is.\n\nEvery number is what the solver reported, or `null`: the daemon never estimates an\niteration count, a residual or a completed fraction.",
+      "properties": {
+        "fraction": {
+          "description": "Completed fraction in `[0, 1]`; `null` when unknown. Never invented.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "iteration": {
+          "description": "Iteration (or time step) of the current phase; `null` when the solver did not report one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_iterations": {
+          "description": "Iteration cap of the current phase; `null` when unknown.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "phase": {
+          "description": "What the job is doing, e.g. `loading_geometry`, `configuring_study`, `solving`.",
+          "type": "string"
+        },
+        "residual": {
+          "description": "Current residual of the phase's convergence measure; `null` when unknown.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "phase"
+      ],
+      "type": "object"
+    },
+    "JobState": {
+      "enum": [
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "RpcError": {
+      "description": "Wire form of an error: the `error` member of a JSON-RPC response, and the whole body of a\nfailed HTTP request on the non-RPC routes.",
+      "properties": {
+        "code": {
+          "description": "JSON-RPC error code (see the table in the `rpc` module documentation).",
+          "format": "int32",
+          "type": "integer"
+        },
+        "data": {
+          "description": "Optional structured detail (e.g. `{ \"reason\": \"non_finite_result\" }`)."
+        },
+        "error_code": {
+          "description": "Stable machine-readable code, e.g. `not_found`, `invalid_params`, `cancelled`.",
+          "type": "string"
+        },
+        "message": {
+          "description": "Human-readable explanation naming the offending field, id or boundary condition.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "error_code",
+        "message"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://blocks.invalid/schemas/v3/job-status.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Point-in-time view of a job, safe to serialise to clients.",
+  "properties": {
+    "cancel_requested": {
+      "type": "boolean"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RpcError"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "job_id": {
+      "type": "string"
+    },
+    "method": {
+      "type": "string"
+    },
+    "progress": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JobProgress"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Latest progress the job reported; `null` until it reports something (a queued job, or\na method that reports nothing). Stays on a finished job."
+    },
+    "queued_ms": {
+      "description": "Time spent waiting in the queue so far (or in total once started).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "run_ms": {
+      "description": "Time spent running so far (or in total once finished); absent while queued.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "state": {
+      "$ref": "#/$defs/JobState"
+    },
+    "submitted_unix_ms": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "job_id",
+    "method",
+    "state",
+    "cancel_requested",
+    "submitted_unix_ms",
+    "queued_ms"
+  ],
+  "title": "JobStatus",
+  "type": "object",
+  "x-blocks-api-version": 3
+}

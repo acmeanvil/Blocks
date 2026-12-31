@@ -17,6 +17,7 @@ use blocks_engine::{LoadGeometryRequest, Session, SolveOptions};
 use blocks_mcp::resolve_material_arg;
 use blocks_puzzle::{ExportPolicy, check_export_destination, validate_package};
 use blocksd::daemon::{self, ParsedArgs};
+use blocksd::fields::{ResultsDestination, export_results, list_study_fields};
 use blocksd::paths::{ContainedExport, export_contained};
 use blocksd::{default_runtime_dir, default_socket_path, default_token_path};
 use serde::Deserialize;
@@ -34,6 +35,10 @@ struct StudyBundleFile {
     export_bundle_dir: Option<PathBuf>,
     #[serde(default = "default_true")]
     write_vti: bool,
+    /// Folder to write every result field into as `results.vti` + `results.json` (units
+    /// recorded in both). `--export-results <dir>` on the command line overrides it.
+    #[serde(default)]
+    export_results_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -64,13 +69,18 @@ fn print_help() {
         "blocks v{} — Fast inline engineering analysis engine (Structural, Thermal, LBM Fluids, CHT)\n\n\
          Usage:\n\
            blocks info                                   Show compute backend, runtime paths & material presets\n\
-           blocks solve <study.json> [--overwrite-export] Run a declarative JSON study bundle\n\
+           blocks solve <study.json> [--overwrite-export] [--export-results <dir>]\n\
+                                                         Run a declarative JSON study file\n\
            blocks check-package <dir>                    Validate a design package used as geometry input\n\
            blocks mcp [options]                          Start the MCP stdio server (see: blocks mcp --help)\n\
            blocks serve [options]                        Run the blocksd daemon (see: blocks serve --help)\n\n\
          `export_bundle_dir` in a study file writes a study bundle: a folder for inspecting the\n\
          result (ParaView VTI, CSV, JSON). No application imports it; hand a design to a\n\
-         high-fidelity solver through Sprint's native project export.",
+         high-fidelity solver through Sprint's native project export.\n\n\
+         `--export-results <dir>` (or `export_results_dir` in the study file) writes every result\n\
+         field of the solved study to <dir>/results.vti (VTK XML ImageData, one array per field,\n\
+         each with its SI unit) and <dir>/results.json (field names, units, kinds and ranges).\n\
+         Existing results files are only replaced with --overwrite-export.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -114,9 +124,20 @@ fn main() {
         "solve" => {
             let mut path: Option<&String> = None;
             let mut overwrite_export = false;
-            for a in &args[1..] {
+            let mut results_dir_flag: Option<PathBuf> = None;
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
                 match a.as_str() {
                     "--overwrite-export" => overwrite_export = true,
+                    "--export-results" => match rest.next() {
+                        Some(dir) if !dir.starts_with("--") => {
+                            results_dir_flag = Some(PathBuf::from(dir));
+                        }
+                        _ => {
+                            eprintln!("--export-results needs a directory");
+                            std::process::exit(2);
+                        }
+                    },
                     flag if flag.starts_with("--") => {
                         eprintln!("unknown flag for blocks solve: {flag}");
                         std::process::exit(2);
@@ -129,7 +150,9 @@ fn main() {
                 }
             }
             let Some(path) = path else {
-                eprintln!("Usage: blocks solve <study.json> [--overwrite-export]");
+                eprintln!(
+                    "Usage: blocks solve <study.json> [--overwrite-export] [--export-results <dir>]"
+                );
                 std::process::exit(2);
             };
             let raw = fs::read_to_string(path).unwrap_or_else(|e| {
@@ -203,6 +226,31 @@ fn main() {
                 }
             });
 
+            // The same for the results export: refuse an occupied destination up front.
+            let results_dest = results_dir_flag
+                .or(bundle.export_results_dir.clone())
+                .map(|dir| {
+                    let abs = std::path::absolute(&dir).unwrap_or_else(|e| {
+                        eprintln!("invalid results directory {}: {e}", dir.display());
+                        std::process::exit(1);
+                    });
+                    if !overwrite_export {
+                        for file in [blocksd::fields::RESULTS_VTI, blocksd::fields::RESULTS_JSON] {
+                            if abs.join(file).exists() {
+                                eprintln!(
+                                    "results export refused: {} already exists (pass --overwrite-export to replace it)",
+                                    abs.join(file).display()
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    ResultsDestination {
+                        out_dir: abs,
+                        overwrite: overwrite_export,
+                    }
+                });
+
             let mut sess = Session::new(1024 * 1024 * 1024);
             let model = sess.load_geometry(bundle.geometry).unwrap_or_else(|e| {
                 eprintln!("geometry load failed: {e}");
@@ -227,10 +275,26 @@ fn main() {
                         std::process::exit(1);
                     })
             });
+            let fields = list_study_fields(&sess, &study.study_id).unwrap_or_else(|e| {
+                eprintln!("listing result fields failed: {e}");
+                std::process::exit(1);
+            });
+            let results = results_dest.as_ref().map(|dest| {
+                export_results(&sess, &study.study_id, dest).unwrap_or_else(|e| {
+                    let msg = match e {
+                        blocksd::paths::ContainedOpError::Denied(d) => d.0,
+                        blocksd::paths::ContainedOpError::Engine(b) => b.to_string(),
+                    };
+                    eprintln!("results export failed: {msg}");
+                    std::process::exit(1);
+                })
+            });
             let out = serde_json::json!({
                 "model": model,
                 "solve": summary,
-                "study_bundle": exported
+                "result_fields": fields.fields,
+                "study_bundle": exported,
+                "results": results
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
         }

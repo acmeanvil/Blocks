@@ -2,6 +2,7 @@
 name = "blocks-grid"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "Shared 8^3 brick-sparse voxel backbone, 27-neighbor adjacency, exact SDF cut-cell volume/area, and GMG hierarchy"

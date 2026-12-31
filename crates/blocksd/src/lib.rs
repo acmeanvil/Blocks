@@ -21,6 +21,7 @@ compile_error!(
 );
 
 pub mod daemon;
+pub mod fields;
 pub mod http;
 pub mod ipc;
 pub mod jobs;

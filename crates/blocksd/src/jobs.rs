@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use blocks_engine::Session;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::log;
@@ -33,7 +33,90 @@ pub type JobFn = Box<dyn FnOnce(&mut Session, &AtomicBool) -> Result<Value, RpcF
 /// Builds (and after a panic, rebuilds) the session on the worker thread.
 pub type SessionFactory = Box<dyn Fn() -> Session + Send>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// What a running job last said about how far it is.
+///
+/// Every number is what the solver reported, or `null`: the daemon never estimates an
+/// iteration count, a residual or a completed fraction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct JobProgress {
+    /// What the job is doing, e.g. `loading_geometry`, `configuring_study`, `solving`.
+    pub phase: String,
+    /// Iteration (or time step) of the current phase; `null` when the solver did not report one.
+    pub iteration: Option<u64>,
+    /// Iteration cap of the current phase; `null` when unknown.
+    pub max_iterations: Option<u64>,
+    /// Current residual of the phase's convergence measure; `null` when unknown.
+    pub residual: Option<f64>,
+    /// Completed fraction in `[0, 1]`; `null` when unknown. Never invented.
+    pub fraction: Option<f64>,
+}
+
+impl JobProgress {
+    /// A phase with nothing else known.
+    pub fn phase(phase: impl Into<String>) -> Self {
+        Self {
+            phase: phase.into(),
+            iteration: None,
+            max_iterations: None,
+            residual: None,
+            fraction: None,
+        }
+    }
+
+    /// Drop anything that cannot go on the wire as a number: a non-finite residual or
+    /// fraction becomes `null`, and a fraction is clamped to `[0, 1]`.
+    fn sanitised(mut self) -> Self {
+        self.residual = self.residual.filter(|r| r.is_finite());
+        self.fraction = self
+            .fraction
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(0.0, 1.0));
+        self
+    }
+}
+
+type ProgressSlot = Arc<Mutex<Option<JobProgress>>>;
+
+thread_local! {
+    /// Progress slot of the job running on this (solver worker) thread.
+    static CURRENT_PROGRESS: std::cell::RefCell<Option<ProgressSlot>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Handle through which a job reports progress. Cheap to clone and `Send + Sync`, so it can be
+/// moved into a solver callback that runs on another thread.
+///
+/// The `solve` and `sprint_verify` jobs hand `Session::solve_with_progress` a closure that
+/// copies each engine report into it (`rpc::engine_progress_sink`).
+#[derive(Clone, Default)]
+pub struct ProgressReporter {
+    slot: Option<ProgressSlot>,
+}
+
+impl ProgressReporter {
+    /// Record the latest progress of the job this reporter belongs to. A reporter taken
+    /// outside a job does nothing.
+    pub fn report(&self, progress: JobProgress) {
+        if let Some(slot) = &self.slot {
+            *lock(slot) = Some(progress.sanitised());
+        }
+    }
+
+    /// Shorthand for a phase change with nothing else known.
+    pub fn phase(&self, phase: &str) {
+        self.report(JobProgress::phase(phase));
+    }
+}
+
+/// The reporter of the job running on the calling thread. Call it from inside a [`JobFn`];
+/// anywhere else it returns a reporter that does nothing.
+pub fn progress_reporter() -> ProgressReporter {
+    ProgressReporter {
+        slot: CURRENT_PROGRESS.with(|c| c.borrow().clone()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Queued,
@@ -58,12 +141,13 @@ struct JobRecord {
     started: Option<Instant>,
     finished: Option<Instant>,
     outcome: Option<Result<Value, RpcFailure>>,
+    progress: ProgressSlot,
     /// Synchronous jobs are dropped from the table as soon as their caller collects the result.
     ephemeral: bool,
 }
 
 /// Point-in-time view of a job, safe to serialise to clients.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct JobStatus {
     pub job_id: String,
     pub method: String,
@@ -75,10 +159,14 @@ pub struct JobStatus {
     /// Time spent running so far (or in total once finished); absent while queued.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_ms: Option<u64>,
+    /// Latest progress the job reported; `null` until it reports something (a queued job, or
+    /// a method that reports nothing). Stays on a finished job.
+    pub progress: Option<JobProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::rpc::RpcError>,
     /// HTTP status equivalent of `error` (not serialised; used by the HTTP job routes).
     #[serde(skip)]
+    #[schemars(skip)]
     pub error_http_status: Option<u16>,
 }
 
@@ -284,6 +372,7 @@ impl JobManager {
                     started: None,
                     finished: None,
                     outcome: None,
+                    progress: Arc::new(Mutex::new(None)),
                     ephemeral,
                 },
             );
@@ -340,6 +429,18 @@ impl JobManager {
         self.enqueue(method, run, false, None)
     }
 
+    /// Like [`Self::submit`], but the job is registered under `client_id` when one is given.
+    /// A malformed id is `invalid_params`; an id already in the job table (queued, running or
+    /// a retained finished job) is `job_id_conflict`.
+    pub fn submit_as(
+        &self,
+        method: &str,
+        run: JobFn,
+        client_id: Option<&str>,
+    ) -> Result<String, RpcFailure> {
+        self.enqueue(method, run, false, client_id)
+    }
+
     /// Queue a job and block until it finishes, returning its result.
     pub fn run_sync(&self, method: &str, run: JobFn) -> Result<Value, RpcFailure> {
         self.run_sync_as(method, run, None)
@@ -393,6 +494,7 @@ impl JobManager {
             submitted_unix_ms: rec.submitted_unix_ms,
             queued_ms: queued_end.duration_since(rec.submitted).as_millis() as u64,
             run_ms,
+            progress: lock(&rec.progress).clone(),
             error: match &rec.outcome {
                 Some(Err(e)) => Some(e.to_wire()),
                 _ => None,
@@ -619,20 +721,24 @@ fn run_one(
         );
         return true;
     }
-    {
+    let slot = {
         let mut t = lock(&shared.table);
-        if let Some(rec) = t.jobs.get_mut(&job.id) {
+        let slot = t.jobs.get_mut(&job.id).map(|rec| {
             rec.state = JobState::Running;
             rec.started = Some(Instant::now());
-        }
+            Arc::clone(&rec.progress)
+        });
         t.queued = t.queued.saturating_sub(1);
         t.running += 1;
-    }
+        slot
+    };
+    CURRENT_PROGRESS.with(|c| *c.borrow_mut() = slot);
     shared.changed.notify_all();
     log::info("job_started", json!({ "job_id": job.id }));
 
     let QueuedJob { id, run, cancel } = job;
     let result = catch_unwind(AssertUnwindSafe(|| run(session, &cancel)));
+    CURRENT_PROGRESS.with(|c| *c.borrow_mut() = None);
     match result {
         Ok(Ok(v)) => finish(shared, &id, JobState::Succeeded, Ok(v)),
         Ok(Err(e)) => {

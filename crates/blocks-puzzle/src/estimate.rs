@@ -23,7 +23,7 @@ use blocks_core::{BlocksError, ConfidenceReport, Hotspot, Result, StudySpec};
 use blocks_grid::BrickGrid;
 use serde::{Deserialize, Serialize};
 
-use crate::adr0101::{
+use crate::design_package::{
     ADR0101_FORMAT_VERSION, DesignFieldRef, DesignManifest, DesignParameter, DesignPart, PartKind,
     Provenance, extract_face_signatures,
 };
@@ -791,7 +791,7 @@ fn write_voxel_surface_stl(path: &Path, grid: &BrickGrid) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adr0101::validate_package;
+    use crate::design_package::validate_package;
     use blocks_core::{
         EstimatedUncertainty, GeometryResolutionReport, Material, Physics, SolverSettings,
     };

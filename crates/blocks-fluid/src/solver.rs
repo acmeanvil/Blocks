@@ -302,6 +302,15 @@ impl LbmSolver {
                 let is_steady = steps_done > check_every
                     && rms_u > 1e-12
                     && ((rms_u - prev_rms_u).abs() / rms_u) < problem.config.steady_tolerance;
+                // The residual is the steady-state measure the loop stops on; the fraction is
+                // of the step budget (the run ends sooner when the flow turns steady).
+                blocks_core::progress::report_budgeted(
+                    "lbm_time_stepping",
+                    steps_done,
+                    max_steps,
+                    (steps_done > check_every && rms_u > 1e-12)
+                        .then(|| (rms_u - prev_rms_u).abs() / rms_u),
+                );
                 on_frame(&FluidFrame {
                     step: steps_done,
                     max_velocity_m_s: max_u_now,
@@ -345,6 +354,15 @@ impl LbmSolver {
                 let is_steady = steps_done > check_every
                     && rms_u > 1e-12
                     && ((rms_u - prev_rms_u).abs() / rms_u) < problem.config.steady_tolerance;
+                // The residual is the steady-state measure the loop stops on; the fraction is
+                // of the step budget (the run ends sooner when the flow turns steady).
+                blocks_core::progress::report_budgeted(
+                    "lbm_time_stepping",
+                    steps_done,
+                    max_steps,
+                    (steps_done > check_every && rms_u > 1e-12)
+                        .then(|| (rms_u - prev_rms_u).abs() / rms_u),
+                );
                 on_frame(&FluidFrame {
                     step: steps_done,
                     max_velocity_m_s: max_u_now,

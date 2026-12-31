@@ -20,21 +20,12 @@ This produces three binaries in `target/release/`:
 | :--- | :--- |
 | `blocksd` | The daemon |
 | `blocks-mcp` | MCP stdio server for AI agents |
-| `blocks` | CLI: `info`, `solve`, `check-package`, `mcp` (same as `blocks-mcp`), `serve` (same as `blocksd`) |
+| `blocks` | CLI: `info`, `solve` (with `--export-results <dir>`), `check-package`, `mcp` (same as `blocks-mcp`), `serve` (same as `blocksd`) |
 
 To install them, copy the three files somewhere on `PATH`. They have no runtime data files.
 
-**Release artifacts.** `.github/workflows/release-binaries.yml` runs the same command on an Apple
-Silicon macOS runner (`aarch64-apple-darwin`) and an x86_64 Linux runner
-(`x86_64-unknown-linux-gnu`, built on Ubuntu 22.04, so glibc 2.35 or newer is required) and
-uploads `blocks-<version>-<target>.tar.gz` plus a `.sha256` file as workflow artifacts. Nothing is
-published as a GitHub Release.
-
-The macOS artifacts are **not signed and not notarised**. The workflow has a placeholder
-notarisation step that is skipped while the `APPLE_NOTARY_KEY` secret is absent, and fails
-deliberately if the secret is added before the step is implemented. A binary downloaded through a
-browser will be quarantined by Gatekeeper; clear it with `xattr -d com.apple.quarantine <file>` or
-build from source.
+Release archives, checksums, the SBOM and signing are described in
+[§12](#12-release-artifacts-and-signing).
 
 ## 2. Start and stop
 
@@ -203,6 +194,42 @@ curl -s -H "$H" -X DELETE "$U/v1/models/<model_id>"           # free a model and
 
 There is one solver worker: jobs run one at a time, in submission order.
 
+**Progress.** Every job status carries `progress`. It is `null` until the job reports something;
+after that it is `{phase, iteration, max_iterations, residual, fraction}`. During a solve these
+are the solver's own reports, once per iteration: `phase` names the loop that is running
+(`structural_pcg`, `thermal_pcg`, `lbm_time_stepping`, `cht_energy_bicgstab`, `modal_subspace`,
+..., prefixed with `error_estimate/`, `patch_refinement/`, `modal/` or `modal_error_estimate/`
+for the stages after the main solve), and `iteration`, `max_iterations` and `residual` are that
+loop's. `fraction` is a number only during the fluid time stepping, which has a step budget;
+everywhere else it is `null`, which means "unknown", not "0 %" (the daemon never estimates one
+from an iteration cap). The inner linear solves of a modal analysis report their phase only. The
+full list of phases is in [the specification, §9.4](06-architecture-specification.md).
+
+`POST /v1/jobs` accepts an optional `client_job_id` (1-64 characters of `[A-Za-z0-9_-]`) next to
+`method` and `params`; the job is then polled and cancelled under that id. Reusing an id that is
+still in the job table is `409 job_id_conflict`.
+
+**Result fields and export.**
+
+```sh
+curl -s -H "$H" "$U/v1/fields/<study_id>"                     # which fields exist, units, grid
+curl -s -H "$H" "$U/v1/fields/<study_id>/von_mises_pa" -o vm.f32   # one field, raw f32
+curl -s -H "$H" -H 'Content-Type: application/json' "$U/v1/rpc" -d \
+  '{"jsonrpc":"2.0","id":1,"method":"export_results","params":{"study_id":"<study_id>","out_dir":"/abs/dir/in/a/workspace/root"}}'
+```
+
+The raw field is little-endian `f32`, `nx*ny*nz*components` values with x varying fastest; a
+vector field stores x, y, z of one voxel together. The `X-Blocks-Unit`, `-Kind`, `-Components`,
+`-Dims`, `-Origin`, `-Voxel-Size` and `-Encoding` response headers describe it.
+`export_results` writes `results.vti` (VTK XML ImageData, opens in ParaView; one array per field,
+each `DataArray` carrying a `unit` attribute) and `results.json` (names, units, kinds, value
+ranges) into `out_dir`, which must be inside a workspace root. Existing results files are
+replaced only with `"overwrite": true`. The same export from the CLI, without a daemon:
+
+```sh
+blocks solve study.json --export-results ./out      # add --overwrite-export to replace
+```
+
 ## 10. Troubleshooting
 
 | Symptom | Cause | What to do |
@@ -238,5 +265,91 @@ and `job_*` lines, the response body (it contains `error_code` and `message`), a
 - The API is versioned by `api_version` in `/v1/health` (currently 3). Version 3 removed
   `POST /solve`, the RPC method `export_puzzle`, the manifest fields `type` and `pressure_pa`, and
   Sprint manifest schema 0.1. There are no compatibility aliases.
-- JSON Schemas for the verify request, verify response and error body are in `schemas/` and are
-  checked against the code by `cargo test -p blocksd --test schemas`.
+- JSON Schemas for the verify request, verify response, error body, job status (with
+  `progress`), `result_fields`, the per-study field listing and the results export are in
+  `schemas/` and are checked against the code by `cargo test -p blocksd --test schemas`.
+- Result field names are read from `result_fields` in `/v1/capabilities` (and, for one study,
+  from `GET /v1/fields/<study_id>`). Do not hard-code them: the list grows with the engine.
+
+## 12. Release artifacts and signing
+
+`.github/workflows/release-binaries.yml` builds `blocksd`, `blocks-mcp` and `blocks` with
+`cargo build --release --locked` on an Apple Silicon macOS runner (`aarch64-apple-darwin`) and an
+x86_64 Linux runner (`x86_64-unknown-linux-gnu`, built on Ubuntu 22.04, so glibc 2.35 or newer is
+required). It runs on every push to `main`, on `v*` tags and on manual dispatch. On a tag the
+build fails unless the tag is `v<workspace version>`. Nothing is published as a GitHub Release;
+the outputs are workflow artifacts:
+
+| File | Content |
+| :--- | :--- |
+| `blocks-<version>-<target>.tar.gz` | The three binaries, `LICENSE`, `README.md`, `docs/operations.md`, `schemas/`, `sbom/` and `BUILD-INFO.txt` |
+| `blocks-<version>-<target>.tar.gz.sha256` | SHA-256 of the archive, in `shasum -a 256 -c` format |
+| `blocks-<version>-<target>.cdx.json` | CycloneDX 1.5 SBOM covering all three binaries (also in the archive as `sbom/blocks.cdx.json`, next to one SBOM per binary) |
+| `blocks-<version>-<target>.tar.gz.asc` | Detached GPG signature of the archive. Linux only, and only when the signing key is configured |
+
+`BUILD-INFO.txt` records the version, target, commit, compiler, the SHA-256 of each binary, and
+the signing state in plain words (`code signature: unsigned`, `notarisation: not notarised`, …).
+
+Verify a download:
+
+```sh
+shasum -a 256 -c blocks-<version>-<target>.tar.gz.sha256
+gpg --verify blocks-<version>-<target>.tar.gz.asc blocks-<version>-<target>.tar.gz   # if signed
+codesign --verify --strict --verbose=2 blocksd                                         # macOS, if signed
+```
+
+**Signing is conditional on repository secrets, and its absence is stated, never hidden.** A
+signing step runs only when all of its secrets are set. When they are not, the step is skipped,
+`BUILD-INFO.txt` and the run summary say the artifact is unsigned, and the build still succeeds.
+When a signing step does run, any failure (bad certificate, rejected notarisation, a signature
+that does not verify) fails the job.
+
+| Step | Runs when these secrets are set | What it does |
+| :--- | :--- | :--- |
+| macOS code signing | `APPLE_CERTIFICATE_P12_BASE64` (Developer ID Application certificate and key as base64 PKCS#12), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` (e.g. `Developer ID Application: Name (TEAMID)`) | Imports the certificate into a temporary keychain, signs each binary with the hardened runtime and a secure timestamp, verifies with `codesign --verify --strict`, deletes the keychain |
+| macOS notarisation | The binaries were signed, and `APPLE_NOTARY_KEY_P8_BASE64` (App Store Connect API key, base64), `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | `xcrun notarytool submit --wait`; fails unless the status is `Accepted` |
+| Linux archive signature | `RELEASE_GPG_PRIVATE_KEY` (armoured private key), optionally `RELEASE_GPG_PASSPHRASE` | `gpg --detach-sign --armor`, then `gpg --verify` of the result |
+
+Limits to know about:
+
+- No secrets are configured today, so current artifacts are **unsigned and not notarised**. An
+  unsigned macOS binary downloaded with a browser is quarantined by Gatekeeper; clear it with
+  `xattr -d com.apple.quarantine <file>` or build from source.
+- The macOS signing and notarisation steps have never run against real Apple credentials. The
+  commands are the documented ones, but the first run with secrets is their first real test.
+  The packaging, SBOM and GPG steps were run locally (the GPG step with a throwaway key).
+- A notarised command-line binary cannot carry a stapled ticket (stapling needs an app bundle,
+  disk image or installer package), so Gatekeeper checks it online the first time it runs.
+- The Linux binaries carry no embedded signature; their integrity rests on the archive checksum
+  and, when present, the GPG signature. Publish the public key out of band.
+- The SBOM lists the crates resolved for that target from `Cargo.lock`. It is generated by
+  `cargo-cyclonedx` and merged by `.github/scripts/merge-sbom.py`.
+
+To reproduce the packaging locally after a build (signing excluded):
+
+```sh
+T=$(rustc -vV | sed -n 's/^host: //p'); V=0.1.0
+cargo build --release --locked --target $T -p blocksd -p blocks-mcp -p blocks-cli
+cargo cyclonedx --format json --spec-version 1.5 --describe binaries --target $T --target-in-filename
+mkdir -p dist/sbom
+mv crates/blocksd/blocksd_bin_$T.cdx.json dist/sbom/blocksd.cdx.json
+mv crates/blocks-mcp/blocks-mcp_bin_$T.cdx.json dist/sbom/blocks-mcp.cdx.json
+mv crates/blocks-cli/blocks_bin_$T.cdx.json dist/sbom/blocks.cdx.json
+python3 .github/scripts/merge-sbom.py $V $T dist/blocks-$V-$T.cdx.json dist/sbom/*.cdx.json
+NAME=blocks-$V-$T VERSION=$V TARGET=$T BIN_DIR=target/$T/release .github/scripts/package-release.sh
+```
+
+## 13. Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request: `cargo fmt
+--check`, `cargo clippy -D warnings`, `cargo test --workspace --locked --no-fail-fast` on macOS
+and Linux, a check that `schemas/` is what the code generates, `cargo audit` and `cargo deny`.
+
+- **Nothing is skipped on Linux.** The hosted Linux runner has no GPU; the one test with a
+  wall-clock budget (the conjugate heat transfer benchmark, 4 s) enforces the budget only when a
+  GPU is present and checks its physics everywhere.
+- **Ignored advisories.** `deny.toml` ignores none. `cargo audit` is given one id,
+  RUSTSEC-2024-0436: an "unmaintained" notice (not a vulnerability) for `paste`, a build-time
+  dependency of `wgpu`.
+- **Wildcard versions are denied.** The workspace crates depend on each other by path with no
+  version; that is allowed because every crate is marked `publish = false`.

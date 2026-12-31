@@ -16,7 +16,7 @@ use std::time::Instant;
 use blocks_core::{
     BlocksError, ConfidenceReport, EstimatedUncertainty, Hotspot, PhysicsFlag, Result,
     check_cancelled, ensure_finite_f32, ensure_finite_scalar, is_converged, is_unconverged,
-    unpack_oct_normal,
+    progress, unpack_oct_normal,
 };
 use blocks_gpu::{DenseCholesky, WgpuBackend};
 use blocks_grid::{
@@ -27,7 +27,7 @@ use rayon::prelude::*;
 use crate::element::{C3d8iReferenceElement, NODE_COORDS};
 use crate::gpu::SolidGpuOperator;
 use crate::model::{StructuralBc, StructuralProblem};
-use crate::stress::{ElementStress, StressRecovery};
+use crate::stress::{ElementStress, RecoveredStress, StressRecovery};
 
 /// Solid occupancy threshold for V1 `C3D8I` elements (`vol_frac >= 0.5` = cell center inside `phi <= 0`,
 /// matching Puzzle ADR 0109!). Avoids artificial bending lever-arm bloat on thin 2–4 voxel walls and
@@ -387,6 +387,54 @@ impl SolidGmgLevel {
             });
     }
 
+    /// Sum of the internal force `(K u)_i` over the constrained DOFs, per axis, in `f64`.
+    /// (`apply_cpu_f64` zeroes exactly those rows, so the reaction needs its own pass.)
+    pub fn constrained_internal_force(&self, u: &[f32]) -> [f64; 3] {
+        let k = &self.elem_ref.k_condensed_f64;
+        (0..self.colored_nodes.len())
+            .into_par_iter()
+            .map(|e| {
+                let nodes = self.colored_nodes[e];
+                let mut any = false;
+                for &nid in &nodes {
+                    let d = nid as usize * 3;
+                    any |=
+                        self.constrained[d] || self.constrained[d + 1] || self.constrained[d + 2];
+                }
+                let mut out = [0.0f64; 3];
+                if !any {
+                    return out;
+                }
+                let scale = self.colored_scales[e] as f64;
+                let mut ue = [0.0f64; 24];
+                for i in 0..8 {
+                    let d = nodes[i] as usize * 3;
+                    for a in 0..3 {
+                        ue[i * 3 + a] = u[d + a] as f64;
+                    }
+                }
+                for i in 0..8 {
+                    let d = nodes[i] as usize * 3;
+                    for a in 0..3 {
+                        if !self.constrained[d + a] {
+                            continue;
+                        }
+                        let row = (i * 3 + a) * 24;
+                        let mut f = 0.0f64;
+                        for j in 0..24 {
+                            f += k[row + j] * ue[j];
+                        }
+                        out[a] += scale * f;
+                    }
+                }
+                out
+            })
+            .reduce(
+                || [0.0f64; 3],
+                |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+            )
+    }
+
     /// 8-color parallel matrix-free `f = K * u` on CPU (identical to `solid_ops.wgsl`).
     pub fn apply_cpu(&self, u: &[f32], f: &mut [f32]) {
         f.fill(0.0);
@@ -571,9 +619,20 @@ pub(crate) struct SolidHierarchy {
     pub elem_region_tags: Vec<u16>,
     /// Tagged boundary area [m^2] attached to active elements, per region id, at this `h`.
     pub region_areas: HashMap<u16, f64>,
-    /// Surface area [m^2] per region id that the pressure/traction assembly applied: the sum of
-    /// `h^2 * (n . e_face)` over the exposed element faces of the region, each counted once.
+    /// Surface area [m^2] per region id that the pressure/traction assembly found under exposed
+    /// element faces: the sum of `h^2 * (n . e_face)` over those faces, each counted once.
     pub load_areas: HashMap<u16, f64>,
+    /// Total external load [N] assembled from every force, pressure, traction and gravity
+    /// load, including the part that landed on constrained DOFs (which goes straight into the
+    /// support and never enters `rhs`).
+    pub applied_force_n: [f64; 3],
+    /// The part of `applied_force_n` that landed on constrained DOFs.
+    pub constrained_ext_load_n: [f64; 3],
+    /// Solid volume [m^3] of sliver cut cells (centre outside the body, so no element) whose
+    /// weight was carried by a neighbouring element, and the volume that had no element next
+    /// to it and so carries no gravity load.
+    pub sliver_volume_carried_m3: f64,
+    pub sliver_volume_orphaned_m3: f64,
     /// Why the coarsest level is not solved exactly (`None` = exact `f64` Cholesky is in use).
     pub coarse_fallback_reason: Option<String>,
     /// Set when a factorised coarse Cholesky solve failed at run time and Jacobi was used instead.
@@ -584,6 +643,10 @@ pub(crate) struct SolidHierarchy {
 /// under exposed element faces, otherwise most of it sits on walls thinner than the grid can
 /// represent and the solve is refused.
 pub const MIN_LOAD_AREA_COVERAGE: f64 = 0.5;
+
+/// How much better (in `n . e_face`) a neighbouring cut voxel must face an exposed element
+/// face than the voxel the face looks into before it decides the face's region instead.
+const EDGE_RETAG_MARGIN: f64 = 0.25;
 
 /// The six element faces as `(axis, outward sign)`.
 const ELEMENT_FACES: [(usize, i32); 6] = [(0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1)];
@@ -626,7 +689,9 @@ impl SolidHierarchy {
         let mut fine = SolidGmgLevel::build_fine(grid, problem)?;
         let n_dofs = fine.num_nodes * 3;
         let mut u_dirichlet = vec![0.0f32; n_dofs];
-        let mut rhs = vec![0.0f32; n_dofs];
+        // External loads are accumulated in f64 (N-22): a load vector summed in f32 from many
+        // face and cell contributions loses the last digits of its own total.
+        let mut rhs = vec![0.0f64; n_dofs];
 
         // Collect ALL boundary faces touching each active solid element (both its own cut surface
         // AND any adjacent outer `v < 0.5` cut voxel!), so edge/corner elements participate in
@@ -722,9 +787,15 @@ impl SolidHierarchy {
         // above deliberately lets an element see every touching region (needed for supports)
         // and so counts some areas twice and drops others; it is not used here.
         let needs_surface_loads = problem.bcs.iter().any(|bc| {
+            // Supports use the same face ownership (below), so that the rim of a supported
+            // face is held however the grid happened to tag the edge voxels.
             matches!(
                 bc,
-                StructuralBc::Pressure { .. } | StructuralBc::Traction { .. }
+                StructuralBc::Pressure { .. }
+                    | StructuralBc::Traction { .. }
+                    | StructuralBc::Fixed { .. }
+                    | StructuralBc::Displacement { .. }
+                    | StructuralBc::Symmetry { .. }
             )
         });
         // Per element: (region id, face index into `ELEMENT_FACES`, `n . e_face`).
@@ -755,25 +826,172 @@ impl SolidHierarchy {
                     if beyond.is_some_and(|ngi| is_active[ngi]) {
                         continue;
                     }
-                    // The surface this face stands in for: the tagged cut voxel it looks into,
-                    // else the element's own tagged cut voxel.
-                    let Some((rid, n)) = beyond
+                    // The surface this face stands in for: the cut voxel it looks into, else
+                    // the element's own cut voxel.
+                    let direct = beyond
                         .and_then(tagged_cut)
                         .filter(|&(rid, _)| rid != 0)
-                        .or_else(|| tagged_cut(gi).filter(|&(rid, _)| rid != 0))
-                    else {
+                        .or_else(|| tagged_cut(gi).filter(|&(rid, _)| rid != 0));
+                    let facing = |n: [f32; 3]| sign as f64 * n[axis] as f64;
+                    let mut best = direct.map(|(rid, n)| (rid, facing(n)));
+                    // A cut voxel on an edge of the part holds two surfaces but one tag and one
+                    // normal. When that tag belongs to the surface facing the other way, the
+                    // face would lose its load (or take the neighbouring face's): along every
+                    // edge of a loaded face that is half a voxel row of area. So a cut voxel
+                    // around it whose region faces this way distinctly better decides instead,
+                    // whatever its tag, including "untagged".
+                    //
+                    // Each region present among the cut voxels around the face is scored by how
+                    // its voxels there face this way on average; the voxel's own normal alone
+                    // does not settle it, because an edge voxel's normal can belong to one
+                    // surface and its tag to the other.
+                    let base = beyond.unwrap_or(gi);
+                    let mut scores: Vec<(u16, f64, u32)> = Vec::new();
+                    for oz in -1i32..=1 {
+                        for oy in -1i32..=1 {
+                            for ox in -1i32..=1 {
+                                let Some((rid, n)) =
+                                    neighbor_voxel(grid, base, ox, oy, oz).and_then(tagged_cut)
+                                else {
+                                    continue;
+                                };
+                                let a = facing(n);
+                                if a.is_nan() {
+                                    continue;
+                                }
+                                match scores.iter_mut().find(|s| s.0 == rid) {
+                                    Some(s) => {
+                                        s.1 += a;
+                                        s.2 += 1;
+                                    }
+                                    None => scores.push((rid, a, 1)),
+                                }
+                            }
+                        }
+                    }
+                    // How far the direct voxel's tag can be trusted to face this way: no more
+                    // than its region does on average around the face.
+                    let credible = best.map_or(0.0, |(rid, own)| {
+                        scores
+                            .iter()
+                            .find(|s| s.0 == rid)
+                            .map_or(own, |s| own.min(s.1 / s.2 as f64))
+                            .max(0.0)
+                    });
+                    let floor = credible + EDGE_RETAG_MARGIN;
+                    let mut better: Option<(u16, f64)> = None;
+                    for from in [beyond, Some(gi)].into_iter().flatten() {
+                        // The eight neighbours in the plane of the face (the diagonal ones
+                        // matter at a corner of the part, where both edge neighbours are
+                        // themselves edge voxels).
+                        let (t1, t2) = ((axis + 1) % 3, (axis + 2) % 3);
+                        for (s1, s2) in [
+                            (-1i32, 0i32),
+                            (1, 0),
+                            (0, -1),
+                            (0, 1),
+                            (-1, -1),
+                            (-1, 1),
+                            (1, -1),
+                            (1, 1),
+                        ] {
+                            let mut q = [0i32; 3];
+                            q[t1] = s1;
+                            q[t2] = s2;
+                            let Some((rid, n)) = neighbor_voxel(grid, from, q[0], q[1], q[2])
+                                .filter(|&c| !is_active[c] || c == gi || from == gi)
+                                .and_then(tagged_cut)
+                            else {
+                                continue;
+                            };
+                            // Another voxel of the same region says nothing new, and a
+                            // candidate is believed no further than its own region faces this
+                            // way on average here.
+                            if best.is_some_and(|(r, _)| r == rid) {
+                                continue;
+                            }
+                            let a = scores
+                                .iter()
+                                .find(|s| s.0 == rid)
+                                .map_or(facing(n), |s| facing(n).min(s.1 / s.2 as f64));
+                            // Edge neighbours are tried first, so a diagonal one only wins
+                            // when it faces this way strictly better.
+                            if a > floor && better.is_none_or(|(_, b)| a > b) {
+                                better = Some((rid, a));
+                            }
+                        }
+                    }
+                    if let Some(b) = better {
+                        best = Some(b);
+                    }
+                    let Some((rid, along)) = best.filter(|&(rid, _)| rid != 0) else {
                         continue;
                     };
-                    // `n` is the normal of the voxel that owns the tag. (Averaging it with the
-                    // normal across the face would remove a bias of about h / 4r in the scalar
-                    // area of a curved face, but blends in the neighbouring face at every edge
-                    // of a flat one, which is the commoner and larger error.)
-                    let along = sign as f64 * n[axis] as f64;
+                    // `along` uses the normal of the voxel that owns the tag. (Averaging it with
+                    // the normal across the face would remove a bias of about h / 4r in the
+                    // scalar area of a curved face, but blends in the neighbouring face at every
+                    // edge of a flat one, which is the commoner and larger error.)
                     if along.is_nan() || along <= 1e-3 {
                         continue;
                     }
                     elem_loads[e].push((rid, f as u8, along));
                     *load_areas.entry(rid).or_insert(0.0) += h2 * along;
+                }
+            }
+        }
+
+        // Gravity on sliver cut cells: a cut cell whose centre is outside the body has no
+        // element, but its solid volume has weight. It is carried by the element next to it
+        // that lies furthest inward, so the total weight is the weight of the whole part.
+        let has_gravity = problem
+            .bcs
+            .iter()
+            .any(|bc| matches!(bc, StructuralBc::Gravity { .. }));
+        let mut extra_vol: Vec<f64> = Vec::new();
+        let (mut sliver_volume_carried_m3, mut sliver_volume_orphaned_m3) = (0.0f64, 0.0f64);
+        if has_gravity {
+            extra_vol = vec![0.0f64; fine.colored_nodes.len()];
+            let mut elem_of_slot: HashMap<usize, u32> = HashMap::new();
+            for (e, &gi) in fine.colored_voxel_idx.iter().enumerate() {
+                elem_of_slot.insert(gi, e as u32);
+            }
+            let cell_vol = (grid.voxel_size as f64).powi(3);
+            for gi in 0..grid.total_voxel_slots() {
+                let v = grid.vol_frac[gi];
+                if v.is_nan() || v <= 0.0 || v >= SOLID_V_MIN {
+                    continue;
+                }
+                let n = unpack_oct_normal(grid.surf_normal_oct[gi]);
+                // Face neighbours first; a sliver on an edge or corner of the part has none
+                // and is carried by the element across the edge or the corner.
+                let mut best: Option<(u8, f32, u32)> = None;
+                for oz in -1i32..=1 {
+                    for oy in -1i32..=1 {
+                        for ox in -1i32..=1 {
+                            let rank = (ox.abs() + oy.abs() + oz.abs()) as u8;
+                            if rank == 0 {
+                                continue;
+                            }
+                            let Some(e) = neighbor_voxel(grid, gi, ox, oy, oz)
+                                .and_then(|ngi| elem_of_slot.get(&ngi).copied())
+                            else {
+                                continue;
+                            };
+                            let inward = -(n[0] * ox as f32 + n[1] * oy as f32 + n[2] * oz as f32)
+                                / (rank as f32).sqrt();
+                            if best.is_none_or(|(r, b, _)| rank < r || (rank == r && inward > b)) {
+                                best = Some((rank, inward, e));
+                            }
+                        }
+                    }
+                }
+                let best = best.map(|(_, a, e)| (a, e));
+                match best {
+                    Some((_, e)) => {
+                        extra_vol[e as usize] += v as f64;
+                        sliver_volume_carried_m3 += v as f64 * cell_vol;
+                    }
+                    None => sliver_volume_orphaned_m3 += v as f64 * cell_vol,
                 }
             }
         }
@@ -788,11 +1006,12 @@ impl SolidHierarchy {
 
             for bc in &problem.bcs {
                 if let StructuralBc::Gravity { accel_m_s2 } = *bc {
-                    let cell_mass = problem.density_kg_m3 * v * h3;
+                    let carried = extra_vol.get(e).copied().unwrap_or(0.0);
+                    let cell_mass = problem.density_kg_m3 * (v + carried) * h3;
                     let nodal_f = [
-                        (cell_mass * accel_m_s2[0] / 8.0) as f32,
-                        (cell_mass * accel_m_s2[1] / 8.0) as f32,
-                        (cell_mass * accel_m_s2[2] / 8.0) as f32,
+                        cell_mass * accel_m_s2[0] / 8.0,
+                        cell_mass * accel_m_s2[1] / 8.0,
+                        cell_mass * accel_m_s2[2] / 8.0,
                     ];
                     for &nid in &nodes {
                         let d = nid as usize * 3;
@@ -869,9 +1088,9 @@ impl SolidHierarchy {
                             }
                             let inv_cnt = 1.0 / (cnt.max(1) as f64);
                             let nodal_f = [
-                                (force_n[0] * frac * inv_cnt) as f32,
-                                (force_n[1] * frac * inv_cnt) as f32,
-                                (force_n[2] * frac * inv_cnt) as f32,
+                                force_n[0] * frac * inv_cnt,
+                                force_n[1] * frac * inv_cnt,
+                                force_n[2] * frac * inv_cnt,
                             ];
                             for &nid in &face_nodes[..cnt] {
                                 let d = nid * 3;
@@ -885,11 +1104,56 @@ impl SolidHierarchy {
                 }
             }
 
-            // Pressure and traction on the element's exposed faces (see `elem_loads`).
+            // Pressure and traction on the element's exposed faces (see `elem_loads`), and
+            // supports on the same faces. A cut voxel on an edge of the part carries one tag;
+            // when that tag is the neighbouring face's, the voxel-tag pass above leaves the rim
+            // row of a supported face free and the support comes out softer on some
+            // orientations than on others. The exposed faces owned by the region hold it.
             if let Some(loads) = elem_loads.get(e) {
                 let face_area = h * h;
                 for &(rid, f, along) in loads {
                     let (axis, sign) = ELEMENT_FACES[f as usize];
+                    // Only a face that mostly faces the supported surface (not a step riser
+                    // of a staircased one seen edge-on).
+                    if along >= 0.5 {
+                        for bc in &problem.bcs {
+                            let (fix, vals): ([bool; 3], [Option<f64>; 3]) = match *bc {
+                                StructuralBc::Fixed { region_id } if rid == region_id => {
+                                    ([true; 3], [None; 3])
+                                }
+                                StructuralBc::Displacement {
+                                    region_id,
+                                    ux,
+                                    uy,
+                                    uz,
+                                } if rid == region_id => {
+                                    ([ux.is_some(), uy.is_some(), uz.is_some()], [ux, uy, uz])
+                                }
+                                StructuralBc::Symmetry {
+                                    region_id,
+                                    normal_axis,
+                                } if rid == region_id && normal_axis < 3 => {
+                                    let mut fx = [false; 3];
+                                    fx[normal_axis] = true;
+                                    (fx, [None; 3])
+                                }
+                                _ => continue,
+                            };
+                            for ln in 0..8 {
+                                if NODE_COORDS[ln][axis] * sign as f64 > 0.0 {
+                                    let d = nodes[ln] as usize * 3;
+                                    for a in 0..3 {
+                                        if fix[a] {
+                                            fine.constrained[d + a] = true;
+                                            if let Some(val) = vals[a] {
+                                                u_dirichlet[d + a] = val as f32;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for bc in &problem.bcs {
                         let force = match *bc {
                             StructuralBc::Pressure {
@@ -903,19 +1167,18 @@ impl SolidHierarchy {
                             StructuralBc::Traction {
                                 region_id,
                                 traction_pa,
-                            } if rid == region_id => [
-                                traction_pa[0] * face_area * along,
-                                traction_pa[1] * face_area * along,
-                                traction_pa[2] * face_area * along,
-                            ],
+                            } if rid == region_id => {
+                                let w = face_area * along;
+                                [traction_pa[0] * w, traction_pa[1] * w, traction_pa[2] * w]
+                            }
                             _ => continue,
                         };
                         for ln in 0..8 {
                             if NODE_COORDS[ln][axis] * sign as f64 > 0.0 {
                                 let d = nodes[ln] as usize * 3;
-                                rhs[d] += (0.25 * force[0]) as f32;
-                                rhs[d + 1] += (0.25 * force[1]) as f32;
-                                rhs[d + 2] += (0.25 * force[2]) as f32;
+                                rhs[d] += 0.25 * force[0];
+                                rhs[d + 1] += 0.25 * force[1];
+                                rhs[d + 2] += 0.25 * force[2];
                             }
                         }
                     }
@@ -926,10 +1189,22 @@ impl SolidHierarchy {
         // Recompute Level 0 block diagonal inverses after constraints are applied!
         fine.compute_block_diag_inv();
 
-        // Lift nonzero Dirichlet displacements into RHS: rhs -= K * u_dirichlet
+        // Totals of the external load, before anything is removed at the supports.
+        let mut applied_force_n = [0.0f64; 3];
+        let mut constrained_ext_load_n = [0.0f64; 3];
+        for (i, &v) in rhs.iter().enumerate() {
+            applied_force_n[i % 3] += v;
+            if fine.constrained[i] {
+                constrained_ext_load_n[i % 3] += v;
+            }
+        }
+
+        // Lift nonzero Dirichlet displacements into RHS: rhs -= K * u_dirichlet. `apply_cpu_f64`
+        // masks constrained rows, which are zeroed below anyway.
         if u_dirichlet.iter().any(|&v| v != 0.0) {
-            let mut k_ud = vec![0.0f32; n_dofs];
-            fine.apply_cpu(&u_dirichlet, &mut k_ud);
+            let ud64: Vec<f64> = u_dirichlet.iter().map(|&v| v as f64).collect();
+            let mut k_ud = vec![0.0f64; n_dofs];
+            fine.apply_cpu_f64(&ud64, &mut k_ud);
             for i in 0..n_dofs {
                 rhs[i] -= k_ud[i];
             }
@@ -939,6 +1214,7 @@ impl SolidHierarchy {
                 rhs[i] = 0.0;
             }
         }
+        let rhs: Vec<f32> = rhs.into_iter().map(|v| v as f32).collect();
 
         // Build geometric coarsening hierarchy until coarsest DOFs <= 1500 (or max 5 levels).
         let mut levels = vec![fine];
@@ -960,9 +1236,42 @@ impl SolidHierarchy {
             elem_region_tags: active_tag,
             region_areas,
             load_areas,
+            applied_force_n,
+            constrained_ext_load_n,
+            sliver_volume_carried_m3,
+            sliver_volume_orphaned_m3,
             coarse_fallback_reason,
             coarse_solve_failed: AtomicBool::new(false),
         })
+    }
+
+    /// Total support reaction [N]: the sum over constrained DOFs of `K u - f_ext`, with `u` the
+    /// full displacement including prescribed values. For a converged solve it balances
+    /// `applied_force_n`.
+    pub fn reaction_force_n(&self, u: &[f32]) -> [f64; 3] {
+        let mut r = self.levels[0].constrained_internal_force(u);
+        for a in 0..3 {
+            r[a] -= self.constrained_ext_load_n[a];
+        }
+        r
+    }
+
+    /// Flags about how the loads were assembled (never silent about dropped weight).
+    pub fn load_flags(&self) -> Vec<PhysicsFlag> {
+        let mut flags = Vec::new();
+        let total = self.sliver_volume_carried_m3 + self.sliver_volume_orphaned_m3;
+        if self.sliver_volume_orphaned_m3 > 1e-3 * total.max(1e-300)
+            && self.sliver_volume_orphaned_m3 > 0.0
+        {
+            flags.push(PhysicsFlag::warning(
+                "gravity_volume_dropped",
+                format!(
+                    "{:.3e} m^3 of solid sits in isolated sliver cells with no element next to it and carries no gravity load.",
+                    self.sliver_volume_orphaned_m3
+                ),
+            ));
+        }
+        flags
     }
 
     /// Flag describing a degraded coarse solve, if any (N-18: never degrade silently).
@@ -1255,6 +1564,7 @@ impl SolidHierarchy {
                         "structural PCG residual became {rel_res} at iteration {iter}"
                     )));
                 }
+                progress::report("structural_pcg", iter, Some(max_iters), Some(rel_res));
                 if is_converged(rel_res, rel_tol) {
                     break;
                 }
@@ -1400,10 +1710,25 @@ pub struct StructuralResult {
     pub node_grid_coords: Vec<[u32; 3]>,
     /// Maximum displacement magnitude `max |u|` [m].
     pub max_displacement_m: f64,
-    /// Per-active-element recovered Cauchy & von Mises stress (using C3D8I bubble recovery).
+    /// Raw per-element finite-element stress (the data the nodal recovery is fitted to).
     pub element_stresses: Vec<ElementStress>,
-    /// SPR-smoothed peak von Mises stress [Pa] (filters staircase corner artifacts!).
+    /// Recovered (superconvergent patch) Cauchy stress per node
+    /// `[sxx, syy, szz, sxy, syz, szx]` [Pa], same node order as `node_grid_coords`.
+    pub nodal_stress_pa: Vec<[f32; 6]>,
+    /// Von Mises stress of the recovered nodal tensor [Pa].
+    pub nodal_von_mises_pa: Vec<f32>,
+    /// Peak of the recovered nodal von Mises field [Pa] over nodes that are not fully fixed.
+    /// `hotspots[0].value_si` is this number.
     pub peak_von_mises_pa: f64,
+    /// Zienkiewicz-Zhu distance between the recovered and the raw element stress [%]
+    /// (`100 * ||sigma* - sigma_h|| / ||sigma*||`); it shrinks as the grid resolves the field.
+    pub stress_recovery_error_pct: f64,
+    /// Total external load assembled on the model [N] (force, pressure, traction, gravity).
+    pub applied_force_n: [f64; 3],
+    /// Total support reaction [N], summed from the internal forces at the constrained DOFs;
+    /// it balances `applied_force_n` to the solver tolerance. `None` for the aggregated
+    /// cut-cell solver, whose operator on the cut cells is not the one this sum uses.
+    pub reaction_force_n: Option<[f64; 3]>,
     /// Minimum safety factor against yield (`yield / peak_von_mises`), if yield strength is known
     /// and the model is actually stressed (`None` rather than infinity for an unstressed model).
     pub min_safety_factor: Option<f64>,
@@ -1578,8 +1903,15 @@ impl StructuralSolver {
             .map(|c| ((c[0] as f64).powi(2) + (c[1] as f64).powi(2) + (c[2] as f64).powi(2)).sqrt())
             .reduce(|| 0.0f64, f64::max);
 
-        // Recover C3D8I stresses + SPR staircase-filtered peak von Mises + EntityRef hotspots!
-        let (element_stresses, peak_vm_pa, hotspots) = StressRecovery::recover(
+        // Superconvergent patch recovery of the nodal stress field, its peak and hotspots.
+        let RecoveredStress {
+            element_stresses,
+            nodal_stress_pa,
+            nodal_von_mises_pa,
+            peak_von_mises_pa: peak_vm_pa,
+            hotspots,
+            recovery_error_pct,
+        } = StressRecovery::recover(
             grid,
             fine,
             &hier.elem_region_tags,
@@ -1587,10 +1919,12 @@ impl StructuralSolver {
             problem.top_k_hotspots,
         );
         ensure_finite_stresses(&element_stresses)?;
+        ensure_finite_f32("recovered nodal von Mises stress", &nodal_von_mises_pa)?;
+        let reaction_force_n = hier.reaction_force_n(&u);
 
         let coarse_fallback = hier.coarse_fallback_flag();
         let coarse_solver_fallback = coarse_fallback.is_some();
-        let (confidence, converged, min_safety_factor) = StructuralEvidence {
+        let (mut confidence, converged, min_safety_factor) = StructuralEvidence {
             grid,
             problem,
             active_elements: fine.colored_nodes.len(),
@@ -1603,13 +1937,23 @@ impl StructuralSolver {
             solver_label: "PCG-GMG",
         }
         .into_report()?;
+        let load_flags = hier.load_flags();
+        if !load_flags.is_empty() {
+            confidence.physics_flags.extend(load_flags);
+            confidence.regrade();
+        }
 
         Ok(StructuralResult {
             nodal_displacement_m: u,
             node_grid_coords: fine.node_coords.clone(),
             max_displacement_m: max_disp,
             element_stresses,
+            nodal_stress_pa,
+            nodal_von_mises_pa,
             peak_von_mises_pa: peak_vm_pa,
+            stress_recovery_error_pct: recovery_error_pct,
+            applied_force_n: hier.applied_force_n,
+            reaction_force_n: Some(reaction_force_n),
             min_safety_factor,
             hotspots,
             iterations: outcome.iterations,

@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use blocks_cht::{ChtProblem, ChtResult, ChtSolver, ChtThermalBc};
+use blocks_cht::{ChtProblem, ChtResult, ChtSolver, ChtThermalBc, two_grid_cht_estimate};
 use blocks_core::{
     Aabb, BackendPreference, BlocksError, FeatureRegion, FeatureTarget, FeatureType, Hotspot,
-    InterpretedFeature, InterpretedTarget, Physics, PhysicsFlag, Result, StudySpec,
-    check_cancelled, units,
+    InterpretedFeature, InterpretedTarget, Physics, PhysicsFlag, Result, ResultFieldKind,
+    SolveProgress, StudySpec, check_cancelled, units,
 };
 use blocks_fluid::{
     DomainFace, FluidBc, FluidFrame, FluidProblem, FluidResult, LbmConfig, LbmSolver,
@@ -29,18 +29,20 @@ use blocks_puzzle::{
 };
 use blocks_solid::{
     AgfemStructuralSolver, ElementStress, LocalPatchRefiner, MAX_MODAL_MODES, ModalResult,
-    ModalSolver, StructuralProblem, StructuralResult, StructuralSolver,
-    two_level_structural_estimate, two_level_structural_estimate_with,
+    ModalSolver, NodalVoxelMap, StructuralBc, StructuralProblem, StructuralResult,
+    StructuralSolver, two_level_modal_estimate, two_level_structural_estimate,
+    two_level_structural_estimate_with,
 };
 use blocks_thermal::{
     SbmThermalSolver, ThermalProblem, ThermalResult, ThermalSolver, two_level_thermal_estimate,
     two_level_thermal_estimate_with,
 };
 
+use crate::fields::{self, MIN_STRESS_FOR_SAFETY_FACTOR_PA};
 use crate::types::{
-    CompareDelta, CompareReport, FieldBuffer, GeometrySourceSpec, LoadGeometryRequest,
-    ModelSummary, ProbePointResult, ProbeQuery, ProbeRegionResult, ProbeResponse, SolveOptions,
-    SolveSummary, StudySummary,
+    CompareDelta, CompareReport, FieldBuffer, FieldValue, GeometrySourceSpec, LoadGeometryRequest,
+    ModeInfo, ModelSummary, ProbeFieldValue, ProbePointResult, ProbeQuery, ProbeRegionResult,
+    ProbeResponse, ResultFieldInfo, SolveOptions, SolveSummary, StudySummary,
 };
 
 /// `SolveSummary::backend_used` for work that ran on the Rayon CPU path.
@@ -66,7 +68,7 @@ const LBM_BYTES_PER_SLOT: usize = 337;
 const CHT_ENERGY_BYTES_PER_SLOT: usize = 160;
 /// Thermal GMG-PCG: system arrays (28) + six PCG vectors and three V-cycle temporaries (36)
 /// + result (4) + coarse levels.
-const THERMAL_BYTES_PER_SLOT: usize = 72;
+const THERMAL_BYTES_PER_SLOT: usize = 136;
 /// Structural GMG-PCG per active voxel: element tables (56), node tables and 3x3 inverse
 /// diagonal (37), rhs/Dirichlet (24), five f64 PCG vectors (120), f32 V-cycle temporaries (48),
 /// prolongation lists (~90), coarse levels (~1/7), result displacement/stress/vM (~80).
@@ -92,12 +94,22 @@ struct ModelRecord {
     cached_grid: Option<(u32, u64, Arc<BrickGrid>)>,
 }
 
-enum CachedSolveField {
+pub(crate) enum CachedSolveField {
     Solid {
         result: StructuralResult,
         modal: Option<ModalResult>,
-        /// Per-voxel-slot von Mises stress [Pa] (same indexing as `BrickGrid`).
+        /// Per-voxel-slot von Mises stress [Pa] (same indexing as `BrickGrid`), from the
+        /// recovered nodal stress field: the surface value on voxels at the surface.
         voxel_vm_pa: Vec<f32>,
+        /// Nodes of `result` on the voxel slots.
+        voxel_map: NodalVoxelMap,
+        /// Nodes of `modal` on the voxel slots, when they are not the nodes of `result`.
+        modal_map: Option<NodalVoxelMap>,
+    },
+    /// A modal-only solve (supports and mass, no load): mode shapes but no static result.
+    Modal {
+        modal: ModalResult,
+        modal_map: NodalVoxelMap,
     },
     Thermal {
         result: ThermalResult,
@@ -108,6 +120,21 @@ enum CachedSolveField {
     Cht {
         result: ChtResult,
     },
+}
+
+fn modal_bytes(m: &ModalResult) -> usize {
+    m.node_grid_coords.capacity() * size_of::<[u32; 3]>()
+        + m.mode_shapes
+            .iter()
+            .map(|s| s.capacity() * size_of::<f32>())
+            .sum::<usize>()
+}
+
+fn check_modal(m: &ModalResult) -> Result<()> {
+    for shape in &m.mode_shapes {
+        check_len("mode shape", shape.len(), m.node_grid_coords.len() * 3)?;
+    }
+    Ok(())
 }
 
 fn fluid_result_bytes(r: &FluidResult) -> usize {
@@ -141,18 +168,20 @@ impl CachedSolveField {
                 result,
                 modal,
                 voxel_vm_pa,
+                voxel_map,
+                modal_map,
             } => {
                 result.nodal_displacement_m.capacity() * size_of::<f32>()
                     + result.node_grid_coords.capacity() * size_of::<[u32; 3]>()
                     + result.element_stresses.capacity() * size_of::<ElementStress>()
+                    + result.nodal_stress_pa.capacity() * size_of::<[f32; 6]>()
+                    + result.nodal_von_mises_pa.capacity() * size_of::<f32>()
                     + voxel_vm_pa.capacity() * size_of::<f32>()
-                    + modal.as_ref().map_or(0, |m| {
-                        m.mode_shapes
-                            .iter()
-                            .map(|s| s.capacity() * size_of::<f32>())
-                            .sum()
-                    })
+                    + voxel_map.heap_bytes()
+                    + modal_map.as_ref().map_or(0, NodalVoxelMap::heap_bytes)
+                    + modal.as_ref().map_or(0, modal_bytes)
             }
+            Self::Modal { modal, modal_map } => modal_bytes(modal) + modal_map.heap_bytes(),
             Self::Thermal { result } => result.temperature_k.capacity() * size_of::<f32>(),
             Self::Fluid { result } => fluid_result_bytes(result),
             Self::Cht { result } => {
@@ -169,16 +198,21 @@ impl CachedSolveField {
         match self {
             Self::Solid {
                 result,
+                modal,
                 voxel_vm_pa,
                 ..
             } => {
                 check_len("von Mises field", voxel_vm_pa.len(), slots)?;
+                if let Some(m) = modal {
+                    check_modal(m)?;
+                }
                 check_len(
                     "nodal displacement field",
                     result.nodal_displacement_m.len(),
                     result.node_grid_coords.len() * 3,
                 )
             }
+            Self::Modal { modal, .. } => check_modal(modal),
             Self::Thermal { result } => {
                 check_len("temperature field", result.temperature_k.len(), slots)
             }
@@ -544,6 +578,36 @@ impl Session {
         opts: SolveOptions,
         cancel: Option<&AtomicBool>,
     ) -> Result<SolveSummary> {
+        self.solve_with_progress(study_id, opts, cancel, None)
+    }
+
+    /// [`Self::solve`] reporting progress. `progress` is called on the calling thread, from
+    /// inside the solver loops, once per iteration (per stability check for the LBM time
+    /// stepping), so it must be cheap and must not call back into the session.
+    ///
+    /// `phase` names the loop (`structural_pcg`, `agfem_pcg`, `thermal_pcg`,
+    /// `thermal_sbm_pcg`, `lbm_time_stepping`, `cht_energy_bicgstab`, `modal_subspace`),
+    /// prefixed by the stage it runs in when that is not the main solve (`error_estimate/`,
+    /// `patch_refinement/`, `modal/`, `modal_error_estimate/`); a stage announces itself once
+    /// with iteration 0. `fraction` is set only for `lbm_time_stepping`, as the share of the
+    /// step budget used (the run ends sooner when the flow turns steady); for the
+    /// residual-driven loops it is `None`, because how many iterations remain is not known.
+    pub fn solve_with_progress(
+        &mut self,
+        study_id: &str,
+        opts: SolveOptions,
+        cancel: Option<&AtomicBool>,
+        progress: Option<&dyn Fn(&SolveProgress)>,
+    ) -> Result<SolveSummary> {
+        blocks_core::progress::with_sink(progress, || self.solve_inner(study_id, opts, cancel))
+    }
+
+    fn solve_inner(
+        &mut self,
+        study_id: &str,
+        opts: SolveOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<SolveSummary> {
         check_cancelled(cancel, "before the solve started")?;
         if opts.modal_modes > MAX_MODAL_MODES {
             return Err(BlocksError::InvalidParameter(format!(
@@ -643,7 +707,10 @@ impl Session {
         let grid_is_new = cached.is_none();
         let grid = match cached {
             Some(g) => g,
-            None => Arc::new(BrickGrid::build(source.as_ref(), h, domain_mode)?),
+            None => {
+                blocks_core::progress::report("grid_build", 0, None, None);
+                Arc::new(BrickGrid::build(source.as_ref(), h, domain_mode)?)
+            }
         };
         check_cancelled(cancel, "after the grid build")?;
 
@@ -654,24 +721,27 @@ impl Session {
         let working_bytes = match spec.physics {
             Physics::SolidMechanics => {
                 companion(solid_voxels.saturating_mul(SOLID_BYTES_PER_ACTIVE_VOXEL))
-                    .saturating_add(slots.saturating_mul(size_of::<f32>()))
-                    // Modal subspace: shapes plus K- and M-products, 3 f32 dofs per node each.
-                    .saturating_add(
-                        opts.modal_modes
-                            .saturating_mul(solid_voxels)
-                            .saturating_mul(36),
-                    )
+                    // Voxel von Mises field and the node-to-voxel map(s).
+                    .saturating_add(slots.saturating_mul(size_of::<f32>() + 2 * 40))
+                    // Modal subspace (requested modes plus guard vectors): shapes in f32, and
+                    // the vectors, their K-products and the Ritz K-products in f64, 3 dofs
+                    // per node; the 2h modal comparison adds one eighth.
+                    .saturating_add(if opts.modal_modes > 0 {
+                        companion(
+                            (opts.modal_modes + 4)
+                                .saturating_mul(solid_voxels)
+                                .saturating_mul(3 * (4 + 4 + 8 + 8 + 8)),
+                        )
+                    } else {
+                        0
+                    })
             }
             Physics::HeatTransfer => companion(slots.saturating_mul(THERMAL_BYTES_PER_SLOT)),
             // The 2h pressure-drop comparison solve (and grid sequencing) adds one eighth.
             Physics::FluidFlow => companion(slots.saturating_mul(LBM_BYTES_PER_SLOT)),
             Physics::ConjugateHeatTransfer => {
-                let b = slots.saturating_mul(LBM_BYTES_PER_SLOT + CHT_ENERGY_BYTES_PER_SLOT);
-                if opts.fluid_sequenced {
-                    companion(b)
-                } else {
-                    b
-                }
+                // The 2h comparison solve (and grid sequencing) adds one eighth.
+                companion(slots.saturating_mul(LBM_BYTES_PER_SLOT + CHT_ENERGY_BYTES_PER_SLOT))
             }
         };
         let required = grid.heap_bytes().saturating_add(working_bytes);
@@ -780,6 +850,8 @@ impl Session {
             fluid_effective_reynolds: outcome.fluid_effective_reynolds,
             modal_converged: outcome.modal_converged,
             interpreted_features,
+            modes: outcome.modes,
+            modal_confidence: outcome.modal_confidence,
         };
 
         // Commit: only a completed solve reaches this point.
@@ -804,6 +876,17 @@ impl Session {
     pub fn probe(&self, study_id: &str, query: ProbeQuery) -> Result<ProbeResponse> {
         let (st, grid, field, summary) = self.solved(study_id)?;
 
+        // Every field of the study on the voxel slots, once, when there are points to read.
+        let point_fields: Vec<fields::SlotField> = if query.points_m.is_empty() {
+            Vec::new()
+        } else {
+            let material = st.spec.solid_material.as_ref();
+            fields::available_names(st.spec.physics, field, material)
+                .iter()
+                .map(|name| fields::slot_field(st.spec.physics, grid, field, material, name))
+                .collect::<Result<_>>()?
+        };
+
         let mut points = Vec::with_capacity(query.points_m.len());
         for &p in &query.points_m {
             let vidx = grid.voxel_index_at(p);
@@ -821,7 +904,20 @@ impl Session {
                 temperature_k: None,
                 velocity_m_s: None,
                 pressure_pa: None,
+                fields: Vec::new(),
             };
+            if let Some(i) = vidx {
+                for f in &point_fields {
+                    if let Some(value) = f.value_at(i) {
+                        pr.fields.push(ProbeFieldValue {
+                            name: f.name.clone(),
+                            unit: f.unit.clone(),
+                            kind: f.kind,
+                            value,
+                        });
+                    }
+                }
+            }
             match field {
                 CachedSolveField::Solid {
                     result,
@@ -836,15 +932,45 @@ impl Session {
                             .solid_material
                             .as_ref()
                             .and_then(|m| m.yield_strength_pa)
-                            && vm > 1.0
+                            && vm > MIN_STRESS_FOR_SAFETY_FACTOR_PA
                         {
-                            pr.safety_factor = Some(yield_pa / vm);
+                            // The same number as the `safety_factor` row (the field is f32).
+                            pr.safety_factor = Some(((yield_pa / vm) as f32) as f64);
                         }
                     }
-                    if let Some(u) = nearest_nodal_displacement(grid, result, p) {
+                    // The typed member and the `displacement` row are the same number: the
+                    // voxel's value where it has one, else the nearest solved node (a point
+                    // just outside the body), which then gets rows of its own.
+                    let row = pr.fields.iter().find_map(|f| match f.value {
+                        FieldValue::Vector(v)
+                            if f.name == blocks_core::capabilities::FIELD_DISPLACEMENT =>
+                        {
+                            Some([v[0] as f32, v[1] as f32, v[2] as f32])
+                        }
+                        _ => None,
+                    });
+                    if let Some(u) = row {
                         pr.displacement_m = Some(u);
+                    } else if let Some(u) = nearest_nodal_displacement(grid, result, p) {
+                        pr.displacement_m = Some(u);
+                        let v = [u[0] as f64, u[1] as f64, u[2] as f64];
+                        pr.fields.push(ProbeFieldValue {
+                            name: blocks_core::capabilities::FIELD_DISPLACEMENT.into(),
+                            unit: units::METRE.into(),
+                            kind: ResultFieldKind::Vector,
+                            value: FieldValue::Vector(v),
+                        });
+                        pr.fields.push(ProbeFieldValue {
+                            name: blocks_core::capabilities::FIELD_DISPLACEMENT_MAGNITUDE.into(),
+                            unit: units::METRE.into(),
+                            kind: ResultFieldKind::Scalar,
+                            value: FieldValue::Scalar(
+                                (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(),
+                            ),
+                        });
                     }
                 }
+                CachedSolveField::Modal { .. } => {}
                 CachedSolveField::Thermal { result } => {
                     if let Some(i) = vidx {
                         pr.temperature_k = Some(result.temperature_k[i] as f64);
@@ -892,7 +1018,7 @@ impl Session {
                             t_sum += t;
                             t_max = t_max.max(t);
                         }
-                        CachedSolveField::Fluid { .. } => {}
+                        CachedSolveField::Fluid { .. } | CachedSolveField::Modal { .. } => {}
                         CachedSolveField::Cht { result } => {
                             let t = result.temperature_k[i] as f64;
                             t_sum += t;
@@ -910,7 +1036,7 @@ impl Session {
                     voxel_count: count,
                     max_von_mises_pa: matches!(field, CachedSolveField::Solid { .. })
                         .then_some(max_vm),
-                    avg_temperature_k: (has_temp && count > 0).then(|| t_sum / count as f64),
+                    avg_temperature_k: (has_temp && count > 0).then_some(t_sum / count as f64),
                     max_temperature_k: (has_temp && count > 0).then_some(t_max),
                 });
             }
@@ -1075,6 +1201,8 @@ impl Session {
                         default_value: 0.0,
                     });
                 }
+                // A modal-only solve has no static field to write.
+                CachedSolveField::Modal { .. } => {}
                 CachedSolveField::Thermal { result } => {
                     extra_vti_fields.push(VtiField {
                         name: "temperature_k".into(),
@@ -1162,88 +1290,72 @@ impl Session {
         )
     }
 
+    /// The result fields that exist for a solved study, in the order of the capability table
+    /// (`blocks_core::result_fields`): no `safety_factor` without a yield strength, one
+    /// `mode_shape_<k>` per computed mode, each with its unit, kind, label and value range.
+    pub fn result_fields(&self, study_id: &str) -> Result<Vec<ResultFieldInfo>> {
+        let (st, grid, field, _summary) = self.solved(study_id)?;
+        let material = st.spec.solid_material.as_ref();
+        fields::available_names(st.spec.physics, field, material)
+            .iter()
+            .map(|name| {
+                let f = fields::slot_field(st.spec.physics, grid, field, material, name)?;
+                let (min, max) = f.range();
+                Ok(ResultFieldInfo {
+                    components: f.components(),
+                    name: f.name,
+                    unit: f.unit,
+                    kind: f.kind,
+                    label: f.label,
+                    min,
+                    max,
+                })
+            })
+            .collect()
+    }
+
     /// Extract a dense volumetric `f32` field for `blocksd` `mmap` shared-memory transport or
     /// Sprint's WebGPU viewport overlay.
+    ///
+    /// `field_name` is any name [`Self::result_fields`] lists, `sdf_m`, or `default` (the
+    /// study's first field). A vector field has `components == 3`, interleaved `x y z` per
+    /// voxel, in the same x-fastest voxel order as a scalar. A field the study does not have
+    /// is `InvalidParameter` with the reason.
     pub fn extract_field_f32(&self, study_id: &str, field_name: &str) -> Result<FieldBuffer> {
-        let (_st, grid, field, _summary) = self.solved(study_id)?;
+        let (st, grid, field, _summary) = self.solved(study_id)?;
+        let material = st.spec.solid_material.as_ref();
 
         let nx = grid.brick_dims[0] as usize * BRICK_DIM;
         let ny = grid.brick_dims[1] as usize * BRICK_DIM;
         let nz = grid.brick_dims[2] as usize * BRICK_DIM;
-        let total = nx * ny * nz;
 
-        let (components, unit, mut data) = match (field, field_name) {
-            (CachedSolveField::Solid { voxel_vm_pa, .. }, "von_mises_pa" | "default") => (
-                1usize,
-                "Pa",
-                scatter_scalar(grid, voxel_vm_pa, 0.0, total, nx, ny),
-            ),
-            (CachedSolveField::Thermal { result }, "temperature_k" | "default") => (
-                1usize,
-                "K",
-                scatter_scalar(grid, &result.temperature_k, 0.0, total, nx, ny),
-            ),
-            (CachedSolveField::Fluid { result }, "velocity_mag_m_s" | "default") => {
-                let mag: Vec<f32> = result
-                    .velocity_m_s
-                    .iter()
-                    .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
-                    .collect();
-                (
-                    1usize,
-                    "m/s",
-                    scatter_scalar(grid, &mag, 0.0, total, nx, ny),
-                )
-            }
-            (CachedSolveField::Fluid { result }, "pressure_pa") => (
-                1usize,
-                "Pa",
-                scatter_scalar(grid, &result.pressure_pa, 0.0, total, nx, ny),
-            ),
-            (CachedSolveField::Cht { result }, "temperature_k" | "default") => (
-                1usize,
-                "K",
-                scatter_scalar(grid, &result.temperature_k, 293.15, total, nx, ny),
-            ),
-            (CachedSolveField::Cht { result }, "velocity_mag_m_s") => {
-                let mag: Vec<f32> = result
-                    .fluid
-                    .velocity_m_s
-                    .iter()
-                    .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
-                    .collect();
-                (
-                    1usize,
-                    "m/s",
-                    scatter_scalar(grid, &mag, 0.0, total, nx, ny),
-                )
-            }
-            (CachedSolveField::Cht { result }, "pressure_pa") => (
-                1usize,
-                "Pa",
-                scatter_scalar(grid, &result.fluid.pressure_pa, 0.0, total, nx, ny),
-            ),
-            (_, "sdf_m") => (
-                1usize,
-                "m",
-                scatter_scalar(grid, &grid.phi, 10.0 * grid.voxel_size, total, nx, ny),
-            ),
-            _ => {
-                return Err(BlocksError::InvalidParameter(format!(
-                    "field '{field_name}' not available for study '{study_id}'"
-                )));
-            }
+        let resolved = if field_name == "default" {
+            fields::available_names(st.spec.physics, field, material)
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    BlocksError::InvalidParameter(format!("study '{study_id}' has no result field"))
+                })?
+        } else {
+            field_name.to_string()
         };
-
-        // Ensure deterministic length.
-        data.resize(total * components, 0.0);
+        let f =
+            fields::slot_field(st.spec.physics, grid, field, material, &resolved).map_err(|e| {
+                match e {
+                    BlocksError::InvalidParameter(why) => {
+                        BlocksError::InvalidParameter(format!("study '{study_id}': {why}"))
+                    }
+                    other => other,
+                }
+            })?;
+        let data = fields::scatter(grid, &f, [nx, ny, nz]);
         Ok(FieldBuffer {
             field_name: field_name.into(),
-            unit: unit.into(),
+            unit: f.unit.clone(),
             origin_m: grid.origin,
             voxel_size_m: grid.voxel_size,
             dims: [nx as u32, ny as u32, nz as u32],
-            components,
+            components: f.components(),
             data,
         })
     }
@@ -1261,6 +1373,8 @@ struct PhysicsOutcome {
     fluid_physical_reynolds: Option<f64>,
     fluid_effective_reynolds: Option<f64>,
     modal_converged: Option<bool>,
+    modes: Vec<ModeInfo>,
+    modal_confidence: Option<blocks_core::ConfidenceReport>,
 }
 
 /// Default analysis box around a body: half the largest body extent (at least four voxels)
@@ -1333,6 +1447,46 @@ fn solve_physics(
             prob.relative_tolerance = spec.settings.relative_tolerance;
             prob.max_iterations = spec.settings.max_iterations;
 
+            // Free vibration needs supports and mass only. With modal modes requested and
+            // nothing loading the model there is no static problem to solve.
+            let has_load = prob.bcs.iter().any(|bc| match *bc {
+                StructuralBc::Force { .. }
+                | StructuralBc::Pressure { .. }
+                | StructuralBc::Traction { .. }
+                | StructuralBc::Gravity { .. } => true,
+                StructuralBc::Displacement { ux, uy, uz, .. } => {
+                    [ux, uy, uz].iter().flatten().any(|&v| v != 0.0)
+                }
+                StructuralBc::Fixed { .. } | StructuralBc::Symmetry { .. } => false,
+            });
+            if !has_load && opts.modal_modes > 0 {
+                let stage = modal_stage(grid, source, &prob, opts.modal_modes, cancel)?;
+                let estimates = EstimateScalars {
+                    mass_kg: solid_mass_kg,
+                    modal_frequencies_hz: stage.modes.iter().map(|m| m.frequency_hz).collect(),
+                    solve_time_ms: Some(stage.modal.solve_time_ms),
+                    ..Default::default()
+                };
+                let modal_map = NodalVoxelMap::build(grid, &stage.modal.node_grid_coords);
+                return Ok(PhysicsOutcome {
+                    estimates,
+                    hotspots: Vec::new(),
+                    confidence: stage.confidence.clone(),
+                    warm_started: false,
+                    backend_used: CPU_BACKEND.to_string(),
+                    modal_converged: Some(stage.modal.converged),
+                    modes: stage.modes,
+                    modal_confidence: Some(stage.confidence),
+                    field: CachedSolveField::Modal {
+                        modal: stage.modal,
+                        modal_map,
+                    },
+                    fluid_viscosity_ratio: None,
+                    fluid_physical_reynolds: None,
+                    fluid_effective_reynolds: None,
+                });
+            }
+
             let warm_guess = match previous {
                 Some(CachedSolveField::Solid { result, .. }) if warm_allowed => {
                     Some(result.nodal_displacement_m.as_slice())
@@ -1365,23 +1519,25 @@ fn solve_physics(
             // Real 2h comparison solve (N-1b / N-2). No estimate is ever invented: if the 2h
             // solve cannot be done the report stays `not_estimated` and says why.
             if res.converged {
-                let est = if advanced {
-                    two_level_structural_estimate_with(
-                        source,
-                        grid,
-                        &prob,
-                        &res,
-                        cancel,
-                        &|g, _| {
-                            AgfemStructuralSolver::solve_cancellable(
-                                g, &prob, sbm_src, sbm_passes, cancel,
-                            )
-                            .map(|r| r.0)
-                        },
-                    )
-                } else {
-                    two_level_structural_estimate(source, grid, &prob, &res, cancel)
-                };
+                let est = blocks_core::progress::scoped_stage("error_estimate", || {
+                    if advanced {
+                        two_level_structural_estimate_with(
+                            source,
+                            grid,
+                            &prob,
+                            &res,
+                            cancel,
+                            &|g, _| {
+                                AgfemStructuralSolver::solve_cancellable(
+                                    g, &prob, sbm_src, sbm_passes, cancel,
+                                )
+                                .map(|r| r.0)
+                            },
+                        )
+                    } else {
+                        two_level_structural_estimate(source, grid, &prob, &res, cancel)
+                    }
+                });
                 match est {
                     Ok(e) => res.confidence.estimated_uncertainty = e.uncertainty(),
                     Err(e) if is_cancelled(&e) => return Err(e),
@@ -1403,9 +1559,11 @@ fn solve_physics(
                     failures.push("the solve produced no hotspot to refine".into());
                 }
                 for hi in 0..count {
-                    match LocalPatchRefiner::refine_hotspot_cancellable(
-                        grid, source, &prob, &res, hi, 6.0, struct_gpu, cancel,
-                    ) {
+                    match blocks_core::progress::scoped_stage("patch_refinement", || {
+                        LocalPatchRefiner::refine_hotspot_cancellable(
+                            grid, source, &prob, &res, hi, 6.0, struct_gpu, cancel,
+                        )
+                    }) {
                         Ok(patch) => {
                             refined_peak = refined_peak.max(patch.fine_peak_vm_pa);
                             max_delta_pct = max_delta_pct.max(patch.stress_delta_pct);
@@ -1439,46 +1597,52 @@ fn solve_physics(
                 }
             }
 
-            let modal = if opts.modal_modes > 0 {
-                let m =
-                    ModalSolver::solve_cancellable(grid, &prob, opts.modal_modes, None, cancel)?;
-                if !m.converged {
+            let modal_stage_out = if opts.modal_modes > 0 {
+                let stage = modal_stage(grid, source, &prob, opts.modal_modes, cancel)?;
+                if !stage.modal.converged {
                     flags.push(PhysicsFlag::warning(
                         "modal_unconverged",
                         format!(
-                            "Modal subspace iteration stopped after {} iterations with eigenvalue change {:.2e} and inner residual {:.2e}; the frequencies are not converged.",
-                            m.subspace_iterations, m.max_eigen_rel_change, m.max_inner_residual
+                            "{} The static result is not affected; see modal_confidence for the frequencies.",
+                            unconverged_modes_message(&stage.modes)
                         ),
                     ));
                 }
-                Some(m)
+                Some(stage)
             } else {
                 None
             };
             res.confidence.physics_flags.extend(flags);
             res.confidence.regrade();
+            let (modal, modes, modal_confidence) = match modal_stage_out {
+                Some(s) => (Some(s.modal), s.modes, Some(s.confidence)),
+                None => (None, Vec::new(), None),
+            };
 
-            // Scatter element von Mises stresses onto BrickGrid voxel slots for probing & .vti.
-            let mut voxel_vm_pa = vec![0.0f32; grid.total_voxel_slots()];
-            for es in &res.element_stresses {
-                let slot = voxel_vm_pa.get_mut(es.voxel_idx).ok_or_else(|| {
-                    BlocksError::SolverFailure(format!(
-                        "internal consistency: element stress refers to voxel {} outside the grid",
-                        es.voxel_idx
-                    ))
-                })?;
-                *slot = es.von_mises_pa;
-            }
+            // The voxel field shown, probed and exported is the recovered nodal stress (the
+            // field the peak and the hotspots come from), not the raw element-centre values.
+            let voxel_map = NodalVoxelMap::build(grid, &res.node_grid_coords);
+            check_len(
+                "recovered nodal von Mises field",
+                res.nodal_von_mises_pa.len(),
+                res.node_grid_coords.len(),
+            )?;
+            let voxel_vm_pa: Vec<f32> = voxel_map
+                .scalar(&res.nodal_von_mises_pa, true)
+                .into_iter()
+                .map(|v| v.unwrap_or(0.0))
+                .collect();
+            let modal_map = modal
+                .as_ref()
+                .filter(|m| m.node_grid_coords != res.node_grid_coords)
+                .map(|m| NodalVoxelMap::build(grid, &m.node_grid_coords));
 
             let estimates = EstimateScalars {
                 max_displacement_m: Some(res.max_displacement_m),
                 peak_von_mises_pa: Some(res.peak_von_mises_pa),
                 min_safety_factor: res.min_safety_factor,
                 mass_kg: solid_mass_kg,
-                modal_frequencies_hz: modal
-                    .as_ref()
-                    .map(|m| m.modes.iter().map(|md| md.frequency_hz).collect())
-                    .unwrap_or_default(),
+                modal_frequencies_hz: modes.iter().map(|m| m.frequency_hz).collect(),
                 solve_time_ms: Some(res.solve_time_ms),
                 ..Default::default()
             };
@@ -1489,10 +1653,14 @@ fn solve_physics(
                 warm_started,
                 backend_used,
                 modal_converged: modal.as_ref().map(|m| m.converged),
+                modes,
+                modal_confidence,
                 field: CachedSolveField::Solid {
                     result: res,
                     modal,
                     voxel_vm_pa,
+                    voxel_map,
+                    modal_map,
                 },
                 fluid_viscosity_ratio: None,
                 fluid_physical_reynolds: None,
@@ -1529,13 +1697,20 @@ fn solve_physics(
             };
 
             if res.converged {
-                let est = if opts.enable_sbm {
-                    two_level_thermal_estimate_with(source, grid, &prob, &res, cancel, &|g, _| {
-                        SbmThermalSolver::solve_cancellable(g, &prob, 4, None, cancel)
-                    })
-                } else {
-                    two_level_thermal_estimate(source, grid, &prob, &res, cancel)
-                };
+                let est = blocks_core::progress::scoped_stage("error_estimate", || {
+                    if opts.enable_sbm {
+                        two_level_thermal_estimate_with(
+                            source,
+                            grid,
+                            &prob,
+                            &res,
+                            cancel,
+                            &|g, _| SbmThermalSolver::solve_cancellable(g, &prob, 4, None, cancel),
+                        )
+                    } else {
+                        two_level_thermal_estimate(source, grid, &prob, &res, cancel)
+                    }
+                });
                 match est {
                     Ok(e) => res.confidence.estimated_uncertainty = e.uncertainty(),
                     Err(e) if is_cancelled(&e) => return Err(e),
@@ -1570,6 +1745,8 @@ fn solve_physics(
                 fluid_physical_reynolds: None,
                 fluid_effective_reynolds: None,
                 modal_converged: None,
+                modes: Vec::new(),
+                modal_confidence: None,
             })
         }
         Physics::FluidFlow => {
@@ -1635,16 +1812,18 @@ fn solve_physics(
             // Real 2h comparison solve for the pressure drop. No estimate is ever invented:
             // if the 2h run cannot be done the report stays `not_estimated` and says why.
             if res.steady && pressure_drop.is_some() && open.inlet.is_some() {
-                match two_grid_pressure_drop_estimate(
-                    source,
-                    grid,
-                    &prob,
-                    &res,
-                    inlet_face,
-                    outlet_face,
-                    gpu_ref,
-                    cancel,
-                ) {
+                match blocks_core::progress::scoped_stage("error_estimate", || {
+                    two_grid_pressure_drop_estimate(
+                        source,
+                        grid,
+                        &prob,
+                        &res,
+                        inlet_face,
+                        outlet_face,
+                        gpu_ref,
+                        cancel,
+                    )
+                }) {
                     Ok(e) => res.confidence.estimated_uncertainty = e.uncertainty(),
                     Err(e) if is_cancelled(&e) => return Err(e),
                     Err(e @ BlocksError::GpuUnavailable(_)) => return Err(e),
@@ -1684,6 +1863,8 @@ fn solve_physics(
                 fluid_physical_reynolds: res.physical_reynolds,
                 fluid_effective_reynolds: res.effective_reynolds,
                 modal_converged: None,
+                modes: Vec::new(),
+                modal_confidence: None,
                 field: CachedSolveField::Fluid { result: res },
             })
         }
@@ -1722,6 +1903,22 @@ fn solve_physics(
                 .physics_flags
                 .iter()
                 .any(|f| f.code == "cht_pressure_drop_unavailable");
+            let mut flags = flags;
+            // Real 2h comparison of the coupled solve. No estimate is ever invented: if the 2h
+            // run cannot be done the report stays `not_estimated` and says why.
+            if res.fluid.steady && res.energy_converged {
+                match blocks_core::progress::scoped_stage("error_estimate", || {
+                    two_grid_cht_estimate(source, grid, &cht_prob, &res, gpu_ref, cancel)
+                }) {
+                    Ok(e) => res.confidence.estimated_uncertainty = e.uncertainty(),
+                    Err(e) if is_cancelled(&e) => return Err(e),
+                    Err(e @ BlocksError::GpuUnavailable(_)) => return Err(e),
+                    Err(e) => flags.push(PhysicsFlag::warning(
+                        "error_estimate_unavailable",
+                        format!("The 2h comparison solve could not be completed, so no discretisation error estimate is reported: {e}"),
+                    )),
+                }
+            }
             res.confidence.physics_flags.extend(flags);
             res.confidence.regrade();
 
@@ -1757,41 +1954,100 @@ fn solve_physics(
                 fluid_physical_reynolds: res.fluid.physical_reynolds,
                 fluid_effective_reynolds: res.fluid.effective_reynolds,
                 modal_converged: None,
+                modes: Vec::new(),
+                modal_confidence: None,
                 field: CachedSolveField::Cht { result: res },
             })
         }
     }
 }
 
-fn scatter_scalar(
+/// What the modal stage of a solve produced.
+struct ModalStage {
+    modal: ModalResult,
+    modes: Vec<ModeInfo>,
+    /// Confidence in the frequencies, from the per-mode residuals and the 2h comparison.
+    confidence: blocks_core::ConfidenceReport,
+}
+
+fn unconverged_modes_message(modes: &[ModeInfo]) -> String {
+    let list: Vec<String> = modes
+        .iter()
+        .filter(|m| !m.converged)
+        .map(|m| match m.residual {
+            Some(r) => format!("mode {} (residual {r:.1e})", m.index),
+            None => format!("mode {} (residual not measured)", m.index),
+        })
+        .collect();
+    format!(
+        "{} of {} natural frequencies did not converge: {}. Their values are not solutions of the model.",
+        list.len(),
+        modes.len(),
+        list.join(", ")
+    )
+}
+
+/// Modal solve plus its own evidence: every mode's residual and verdict, and the change of
+/// each frequency between the 2h and the h grid. Nothing is estimated that was not computed.
+fn modal_stage(
     grid: &BrickGrid,
-    src: &[f32],
-    default_val: f32,
-    total: usize,
-    nx: usize,
-    ny: usize,
-) -> Vec<f32> {
-    let mut out = vec![default_val; total];
-    for (b_id, &[bx, by, bz]) in grid.brick_coords.iter().enumerate() {
-        let base = b_id * BRICK_VOL;
-        let gx0 = bx as usize * BRICK_DIM;
-        let gy0 = by as usize * BRICK_DIM;
-        let gz0 = bz as usize * BRICK_DIM;
-        for lz in 0..BRICK_DIM {
-            let gz = gz0 + lz;
-            for ly in 0..BRICK_DIM {
-                let gy = gy0 + ly;
-                let row = nx * (gy + ny * gz);
-                for lx in 0..BRICK_DIM {
-                    let s_idx = base + lx + BRICK_DIM * (ly + BRICK_DIM * lz);
-                    if s_idx < src.len() {
-                        out[gx0 + lx + row] = src[s_idx];
-                    }
+    source: &dyn GeometrySource,
+    prob: &StructuralProblem,
+    n_modes: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<ModalStage> {
+    let modal = blocks_core::progress::scoped_stage("modal", || {
+        ModalSolver::solve_cancellable(grid, prob, n_modes, None, cancel)
+    })?;
+    let mut modes: Vec<ModeInfo> = modal
+        .modes
+        .iter()
+        .map(|m| ModeInfo {
+            index: m.mode_number,
+            frequency_hz: m.frequency_hz,
+            converged: m.converged,
+            residual: m.residual.is_finite().then_some(m.residual),
+            mesh_change_pct: None,
+        })
+        .collect();
+    let mut flags = Vec::new();
+    let mut uncertainty = blocks_core::EstimatedUncertainty::not_estimated();
+    if modal.converged {
+        match blocks_core::progress::scoped_stage("modal_error_estimate", || {
+            two_level_modal_estimate(source, grid, prob, &modal, cancel)
+        }) {
+            Ok(e) => {
+                for (m, &pct) in modes.iter_mut().zip(&e.frequency_change_pct) {
+                    m.mesh_change_pct = Some(pct as f64);
                 }
+                uncertainty = e.uncertainty();
             }
+            Err(e) if is_cancelled(&e) => return Err(e),
+            Err(e) => flags.push(PhysicsFlag::warning(
+                "error_estimate_unavailable",
+                format!("The 2h modal comparison solve could not be completed, so no discretisation error estimate is reported for the frequencies: {e}"),
+            )),
         }
+    } else {
+        flags.push(PhysicsFlag::error(
+            "modal_unconverged",
+            unconverged_modes_message(&modes),
+        ));
     }
-    out
+    let confidence = blocks_core::ConfidenceReport::from_evidence(
+        uncertainty,
+        grid.resolution_report(grid.stats.interior_solid_voxels + grid.stats.cut_boundary_voxels),
+        flags,
+        vec![
+            "damping (undamped natural frequencies)".into(),
+            "stress stiffening from any static load".into(),
+        ],
+    );
+    Ok(ModalStage {
+        modal,
+        modes,
+        confidence,
+    })
 }
 
 fn build_geometry_source(

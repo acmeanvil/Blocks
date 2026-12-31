@@ -273,3 +273,56 @@ fn sequenced_cht_fields_are_indexed_by_the_callers_grid() {
     assert_eq!(res.fluid.pressure_pa.len(), n);
     assert_eq!(res.fluid.is_fluid.len(), n);
 }
+
+/// Item 6: a steady, converged CHT solve gets a real two-grid estimate (the coupled problem
+/// solved again at `2h`); an unsteady one is refused, never given a number.
+#[test]
+fn two_grid_estimate_compares_a_real_2h_solve_and_refuses_an_unsteady_flow() {
+    use crate::estimate::{METHOD_TWO_GRID_CHT, two_grid_cht_estimate};
+    let s = sphere();
+    let g = grid_for(&s);
+
+    let unsteady_problem = cht(heated(), 60);
+    let unsteady = ChtSolver::solve(&g, &s, &unsteady_problem, None, None, None).unwrap();
+    assert!(!unsteady.fluid.steady);
+    let e = two_grid_cht_estimate(&s, &g, &unsteady_problem, &unsteady, None, None).unwrap_err();
+    assert!(e.to_string().contains("steady"), "{e}");
+
+    // A raised (declared) viscosity lets this small case settle within the step budget.
+    let mut problem = cht(heated(), 6000);
+    let nu = Material::air_20c().kinematic_viscosity_m2_s().unwrap();
+    problem.fluid = fluid_with(6000, Some(8.0 * nu));
+    problem.fluid.config.steady_tolerance = 1e-4;
+    let fine = ChtSolver::solve(&g, &s, &problem, None, None, None).unwrap();
+    assert!(
+        fine.fluid.steady && fine.energy_converged,
+        "steps {} steady {} energy residual {}",
+        fine.fluid.steps_executed,
+        fine.fluid.steady,
+        fine.energy_residual
+    );
+    let est = two_grid_cht_estimate(&s, &g, &problem, &fine, None, None).unwrap();
+    eprintln!(
+        "CHT two-grid: rise h={:.3} K, 2h={:.3} K ({:.1}%), pressure drop change {:?}%, {:.0} ms",
+        est.fine_temperature_rise_k,
+        est.coarse_temperature_rise_k,
+        est.temperature_rise_pct,
+        est.pressure_drop_pct,
+        est.solve_time_ms
+    );
+    assert_eq!(est.coarse_voxel_size_m, 2.0 * H);
+    assert_eq!(
+        est.fine_temperature_rise_k,
+        fine.solid_max_temp_k - fine.fluid_inlet_bulk_temp_k
+    );
+    // The 2h solve is a different discretisation: the two rises differ, by a finite amount.
+    assert!(est.temperature_rise_pct.is_finite() && est.temperature_rise_pct > 0.0);
+    let u = est.uncertainty();
+    assert_eq!(u.method, METHOD_TWO_GRID_CHT);
+    assert_eq!(u.primary_field_pct, Some(est.temperature_rise_pct));
+    assert!(u.is_estimated());
+
+    let cancel = AtomicBool::new(true);
+    let e = two_grid_cht_estimate(&s, &g, &problem, &fine, None, Some(&cancel)).unwrap_err();
+    assert_eq!(e.code(), "cancelled");
+}

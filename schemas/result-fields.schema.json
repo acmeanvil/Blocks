@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "FieldKind": {
+      "oneOf": [
+        {
+          "const": "scalar",
+          "description": "One value per voxel.",
+          "type": "string"
+        },
+        {
+          "const": "vector",
+          "description": "Three values (x, y, z) per voxel.",
+          "type": "string"
+        }
+      ]
+    },
+    "ResultFieldInfo": {
+      "description": "One entry of `result_fields` in the capability document.",
+      "properties": {
+        "available": {
+          "description": "When the field exists: `always`, or the condition (a material property or a solve\noption) without which it is absent rather than filled.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/FieldKind"
+        },
+        "label": {
+          "description": "Short human-readable name.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Name used in `GET /v1/fields/<study_id>/<name>`. May contain the template `<n>`\n(numbered from 1) in the capability document; never in a per-study listing.",
+          "type": "string"
+        },
+        "unit": {
+          "description": "SI unit (`1` for a dimensionless quantity).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "unit",
+        "kind",
+        "label",
+        "available"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://blocks.invalid/schemas/v3/result-fields.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "items": {
+    "$ref": "#/$defs/ResultFieldInfo"
+  },
+  "title": "Array_of_ResultFieldInfo",
+  "type": "array",
+  "x-blocks-api-version": 3
+}

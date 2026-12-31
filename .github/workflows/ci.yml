@@ -21,7 +21,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -31,7 +31,7 @@ jobs:
     name: clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -44,30 +44,46 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # --locked: the committed Cargo.lock is the build; a drifted lockfile fails CI.
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one failing crate must not hide the results of the others.
+      # The hosted Linux runner has no GPU adapter; tests that assert a wall-clock budget
+      # only enforce it when a GPU is present, so nothing is skipped on either platform.
+      - run: cargo test --workspace --locked --no-fail-fast
+
+  schemas:
+    name: schemas are generated
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Regenerate schemas/ from the Rust types; a diff means a stale checked-in file.
+      - run: BLOCKS_UPDATE_SCHEMAS=1 cargo test -p blocksd --locked --test schemas
+      - run: git diff --exit-code -- schemas
 
   audit:
     name: cargo-audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      - run: cargo audit --deny warnings
+      # One ignore: RUSTSEC-2024-0436 (paste is unmaintained). It is a notice, not a
+      # vulnerability; paste is a build-time proc-macro pulled in by metal through wgpu and
+      # has no maintained replacement upstream yet.
+      - run: cargo audit --deny warnings --ignore RUSTSEC-2024-0436
 
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:

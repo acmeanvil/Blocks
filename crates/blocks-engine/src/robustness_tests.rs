@@ -746,9 +746,10 @@ fn drop_and_lru_eviction_release_cached_results() {
     // Summaries survive eviction, so iteration comparison still works.
     s.compare(&a, &b).unwrap();
 
-    // Re-solving `b` needs ~1.27 MB of grid + working memory; with 1.4 MB available the cached
-    // results of `a` are evicted to make room instead of growing past the budget.
-    assert!(s.set_memory_budget_bytes(1_400_000).is_empty());
+    // Re-solving `b` needs ~2.15 MB of grid + working memory (the f64 outer loop of the thermal
+    // solver holds its Krylov vectors in f64); with 2.3 MB available the cached results of `a`
+    // are evicted to make room instead of growing past the budget.
+    assert!(s.set_memory_budget_bytes(2_300_000).is_empty());
     let r = s.solve(&b, SolveOptions::default(), None).unwrap();
     assert!(!r.warm_started, "evicted fields cannot warm-start");
     s.probe(&b, ProbeQuery::default()).unwrap();
@@ -1150,6 +1151,12 @@ fn solve_options_geometry_kinds_and_result_units_match_the_capabilities_table() 
         temperature_k: Some(0.0),
         velocity_m_s: Some([0.0; 3]),
         pressure_pa: Some(0.0),
+        fields: vec![crate::ProbeFieldValue {
+            name: "von_mises_pa".into(),
+            unit: "Pa".into(),
+            kind: crate::ResultFieldKind::Scalar,
+            value: crate::FieldValue::Scalar(0.0),
+        }],
     };
     let region = crate::ProbeRegionResult {
         region_name: "r".into(),
@@ -1164,6 +1171,14 @@ fn solve_options_geometry_kinds_and_result_units_match_the_capabilities_table() 
         serde_json::to_value(&region).unwrap(),
     ] {
         for (k, val) in v.as_object().unwrap() {
+            // `fields` is a list of rows, each carrying its own unit.
+            if k == "fields" {
+                assert!(probe_units.contains(&"fields.value"));
+                for row in val.as_array().unwrap() {
+                    assert!(row["unit"].is_string());
+                }
+                continue;
+            }
             if val.is_number() || val.is_array() {
                 assert!(
                     probe_units.contains(&k.as_str()),
@@ -1438,4 +1453,472 @@ fn steady_fluid_solve_carries_a_two_grid_pressure_drop_estimate() {
     let pct = c.estimated_uncertainty.primary_field_pct.unwrap();
     assert!(pct.is_finite() && pct >= 0.0, "{pct}");
     assert!(r.estimates.pressure_drop_pa.unwrap() > 0.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 3: result fields, probe rows, progress, modal evidence.
+// ---------------------------------------------------------------------------------------------
+
+fn field_names(s: &Session, study: &str) -> Vec<String> {
+    s.result_fields(study)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.name)
+        .collect()
+}
+
+#[test]
+fn solid_study_lists_extracts_and_probes_every_field_with_units() {
+    use crate::{FieldValue, ResultFieldKind};
+    let mut s = Session::new_cpu_only(512 * MIB);
+    let m = load_box(&mut s, "beam", [0.04, 0.01, 0.01]);
+    let st = s
+        .configure_study(&m, cantilever_spec(0.0025), None)
+        .unwrap()
+        .study_id;
+    let sum = s
+        .solve(
+            &st,
+            SolveOptions {
+                modal_modes: 2,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // Steel has a yield strength, two modes were computed.
+    assert_eq!(
+        field_names(&s, &st),
+        [
+            "von_mises_pa",
+            "displacement",
+            "displacement_magnitude",
+            "safety_factor",
+            "mode_shape_1",
+            "mode_shape_2"
+        ]
+    );
+    let caps = blocks_core::result_fields(Physics::SolidMechanics);
+    for f in s.result_fields(&st).unwrap() {
+        let listed = caps
+            .iter()
+            .find(|c| {
+                c.name == f.name || (c.name.contains("<n>") && f.name.starts_with("mode_shape_"))
+            })
+            .unwrap();
+        assert_eq!(
+            (f.unit.as_str(), f.kind),
+            (listed.unit.as_str(), listed.kind)
+        );
+        assert_eq!(blocks_core::field_unit(&f.name), Some(f.unit.as_str()));
+        assert!(
+            f.min.is_some() && f.max.is_some() && f.min <= f.max,
+            "{f:?}"
+        );
+        let fb = s.extract_field_f32(&st, &f.name).unwrap();
+        assert_eq!(fb.components, f.components);
+        assert_eq!(fb.unit, f.unit);
+        let voxels = (fb.dims[0] * fb.dims[1] * fb.dims[2]) as usize;
+        assert_eq!(fb.data.len(), voxels * f.components);
+        assert!(fb.data.iter().all(|v| v.is_finite()));
+    }
+    // The stress field is the recovered field the summary's peak comes from.
+    let vm = s.result_fields(&st).unwrap().remove(0);
+    let peak = sum.estimates.peak_von_mises_pa.unwrap();
+    assert!(vm.max.unwrap() <= peak * 1.0001 && vm.max.unwrap() > 0.5 * peak);
+    // The mode shape is scaled so its largest nodal displacement is 1.
+    let shape = s
+        .result_fields(&st)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.name == "mode_shape_1")
+        .unwrap();
+    assert!(shape.max.unwrap() <= 1.0 + 1e-6 && shape.max.unwrap() > 0.5);
+    // The largest displacement on the voxels agrees with the summary's nodal maximum.
+    let disp = s.extract_field_f32(&st, "displacement_magnitude").unwrap();
+    let max_u = disp.data.iter().copied().fold(0.0f32, f32::max) as f64;
+    let want = sum.estimates.max_displacement_m.unwrap();
+    assert!(
+        max_u <= want * 1.0001 && max_u > 0.9 * want,
+        "{max_u} vs {want}"
+    );
+
+    // Unknown or absent fields are `invalid_parameter` with the reason.
+    for bad in ["mode_shape_3", "temperature_k", "nonsense"] {
+        let e = s.extract_field_f32(&st, bad).unwrap_err();
+        assert_eq!(e.code(), "invalid_parameter", "{bad}: {e}");
+    }
+
+    // Probe: one row per field, each with its unit; typed members agree with the rows.
+    let probe = s
+        .probe(
+            &st,
+            ProbeQuery {
+                points_m: vec![[0.03, 0.005, 0.005]],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let p = &probe.points[0];
+    let names: Vec<&str> = p.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, field_names(&s, &st));
+    for row in &p.fields {
+        assert_eq!(blocks_core::field_unit(&row.name), Some(row.unit.as_str()));
+        match (row.kind, row.value) {
+            (ResultFieldKind::Scalar, FieldValue::Scalar(v)) => assert!(v.is_finite()),
+            (ResultFieldKind::Vector, FieldValue::Vector(v)) => {
+                assert!(v.iter().all(|c| c.is_finite()))
+            }
+            other => panic!("kind and value disagree: {other:?}"),
+        }
+    }
+    let row = |n: &str| p.fields.iter().find(|f| f.name == n).unwrap().value;
+    assert_eq!(
+        row("von_mises_pa"),
+        FieldValue::Scalar(p.von_mises_pa.unwrap())
+    );
+    assert_eq!(
+        row("safety_factor"),
+        FieldValue::Scalar(p.safety_factor.unwrap())
+    );
+    let u = p.displacement_m.unwrap();
+    assert_eq!(
+        row("displacement"),
+        FieldValue::Vector([u[0] as f64, u[1] as f64, u[2] as f64])
+    );
+    // A vector serialises as [x, y, z] and a scalar as a number.
+    let json = serde_json::to_value(p).unwrap();
+    assert!(json["fields"][0]["value"].is_number());
+    assert!(
+        json["fields"][1]["value"]
+            .as_array()
+            .is_some_and(|a| a.len() == 3)
+    );
+    assert_eq!(json["fields"][1]["kind"], "vector");
+}
+
+#[test]
+fn safety_factor_is_absent_without_a_yield_strength_never_filled() {
+    let mut s = Session::new_cpu_only(512 * MIB);
+    let m = load_box(&mut s, "beam", [0.04, 0.01, 0.01]);
+    let mut spec = cantilever_spec(0.0025);
+    spec.solid_material.as_mut().unwrap().yield_strength_pa = None;
+    let st = s.configure_study(&m, spec, None).unwrap().study_id;
+    let sum = s.solve(&st, SolveOptions::default(), None).unwrap();
+    assert!(sum.estimates.min_safety_factor.is_none());
+    assert!(sum.modes.is_empty() && sum.modal_confidence.is_none());
+    assert_eq!(
+        field_names(&s, &st),
+        ["von_mises_pa", "displacement", "displacement_magnitude"]
+    );
+    let e = s.extract_field_f32(&st, "safety_factor").unwrap_err();
+    assert_eq!(e.code(), "invalid_parameter");
+    assert!(e.to_string().contains("yield strength"), "{e}");
+    let probe = s
+        .probe(
+            &st,
+            ProbeQuery {
+                points_m: vec![[0.02, 0.005, 0.005]],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(probe.points[0].safety_factor.is_none());
+    assert!(
+        probe.points[0]
+            .fields
+            .iter()
+            .all(|f| f.name != "safety_factor")
+    );
+}
+
+#[test]
+fn solve_reports_progress_from_every_stage_without_inventing_a_fraction() {
+    use std::cell::RefCell;
+    let mut s = Session::new_cpu_only(512 * MIB);
+    let m = load_box(&mut s, "beam", [0.04, 0.01, 0.01]);
+    let st = s
+        .configure_study(&m, cantilever_spec(0.0025), None)
+        .unwrap()
+        .study_id;
+    let seen: RefCell<Vec<crate::SolveProgress>> = RefCell::new(Vec::new());
+    let sink = |p: &crate::SolveProgress| seen.borrow_mut().push(p.clone());
+    s.solve_with_progress(
+        &st,
+        SolveOptions {
+            modal_modes: 1,
+            ..Default::default()
+        },
+        None,
+        Some(&sink),
+    )
+    .unwrap();
+    let seen = seen.into_inner();
+    let phases: std::collections::BTreeSet<&str> = seen.iter().map(|p| p.phase.as_str()).collect();
+    for want in [
+        "grid_build",
+        "structural_pcg",
+        "error_estimate/structural_pcg",
+        "modal/modal_subspace",
+        "modal/structural_pcg",
+        "modal_error_estimate/modal_subspace",
+    ] {
+        assert!(
+            phases.contains(want),
+            "missing phase {want}; saw {phases:?}"
+        );
+    }
+    let pcg: Vec<_> = seen
+        .iter()
+        .filter(|p| p.phase == "structural_pcg")
+        .collect();
+    assert!(pcg.iter().all(|p| p.max_iterations == Some(2000)));
+    assert!(
+        pcg.iter()
+            .any(|p| p.iteration >= 1 && p.residual.is_some_and(|r| r.is_finite()))
+    );
+    // A residual-driven loop does not know how much is left.
+    assert!(seen.iter().all(|p| p.fraction.is_none()));
+
+    // The LBM time stepping has a step budget, so it does report a fraction of it.
+    let ms = load_sphere(&mut s);
+    let fl = s
+        .configure_study(&ms, fluid_spec("x_min"), fluid_domain())
+        .unwrap()
+        .study_id;
+    let seen: RefCell<Vec<crate::SolveProgress>> = RefCell::new(Vec::new());
+    let sink = |p: &crate::SolveProgress| seen.borrow_mut().push(p.clone());
+    s.solve_with_progress(
+        &fl,
+        SolveOptions {
+            fluid_max_steps: Some(400),
+            ..Default::default()
+        },
+        None,
+        Some(&sink),
+    )
+    .unwrap();
+    let seen = seen.into_inner();
+    let lbm: Vec<_> = seen
+        .iter()
+        .filter(|p| p.phase == "lbm_time_stepping")
+        .collect();
+    assert!(!lbm.is_empty());
+    for p in &lbm {
+        let f = p.fraction.unwrap();
+        assert!(f > 0.0 && f <= 1.0);
+        assert_eq!(f, p.iteration as f64 / p.max_iterations.unwrap() as f64);
+    }
+    assert_eq!(
+        field_names(&s, &fl),
+        ["velocity", "velocity_mag_m_s", "pressure_pa"]
+    );
+    let v = s.extract_field_f32(&fl, "velocity").unwrap();
+    let mag = s.extract_field_f32(&fl, "velocity_mag_m_s").unwrap();
+    assert_eq!(v.components, 3);
+    assert_eq!(v.data.len(), 3 * mag.data.len());
+    for (i, m) in mag.data.iter().enumerate() {
+        let c = &v.data[i * 3..i * 3 + 3];
+        let want = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        assert!((m - want).abs() <= 1e-6 * want.max(1.0));
+    }
+}
+
+#[test]
+fn modal_study_needs_no_load_and_carries_its_own_confidence_evidence() {
+    let mut s = Session::new_cpu_only(512 * MIB);
+    let m = load_box(&mut s, "beam", [0.08, 0.008, 0.016]);
+    let mut spec = cantilever_spec(0.002);
+    spec.features
+        .retain(|f| f.feature_type == FeatureType::Fixed);
+    let st = s.configure_study(&m, spec, None).unwrap().study_id;
+
+    // Without modal modes an unloaded model is still refused: there is nothing to solve.
+    let e = s.solve(&st, SolveOptions::default(), None).unwrap_err();
+    assert_eq!(e.code(), "ill_posed", "{e}");
+
+    let sum = s
+        .solve(
+            &st,
+            SolveOptions {
+                modal_modes: 2,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(sum.modes.len(), 2);
+    assert_eq!(sum.estimates.modal_frequencies_hz.len(), 2);
+    assert!(sum.estimates.peak_von_mises_pa.is_none());
+    assert!(sum.estimates.max_displacement_m.is_none());
+    assert!(sum.hotspots.is_empty());
+    for (k, mode) in sum.modes.iter().enumerate() {
+        assert_eq!(mode.index, k + 1);
+        assert!(mode.converged && mode.residual.unwrap() < 1e-2, "{mode:?}");
+        assert_eq!(mode.frequency_hz, sum.estimates.modal_frequencies_hz[k]);
+        // The 2h comparison was really run: 4 voxels through the thickness against 2.
+        let change = mode.mesh_change_pct.unwrap();
+        assert!(
+            change.is_finite() && change > 0.0 && change < 20.0,
+            "{mode:?}"
+        );
+    }
+    // Euler-Bernoulli, weak axis: (1.8751)^2 / (2 pi L^2) * t * sqrt(E / (12 rho)).
+    let steel = Material::structural_steel();
+    let f1 = 1.875_104f64.powi(2) / (std::f64::consts::TAU * 0.08 * 0.08)
+        * 0.008
+        * (steel.youngs_modulus_pa.unwrap() / (12.0 * steel.density_kg_m3)).sqrt();
+    let got = sum.modes[0].frequency_hz;
+    assert!(
+        (got - f1).abs() < 0.05 * f1,
+        "f1 {got} Hz vs beam theory {f1} Hz"
+    );
+
+    // The frequencies' own evidence: the estimate is the worst two-grid change.
+    let conf = sum.modal_confidence.as_ref().unwrap();
+    assert_eq!(&sum.confidence, conf);
+    let worst = sum
+        .modes
+        .iter()
+        .map(|m| m.mesh_change_pct.unwrap())
+        .fold(0.0, f64::max);
+    assert_eq!(
+        conf.estimated_uncertainty.primary_field_pct,
+        Some(worst as f32)
+    );
+    assert!(
+        conf.physics_flags
+            .iter()
+            .all(|f| f.code != "modal_unconverged")
+    );
+
+    // Mode shapes are served; static fields are absent, not zero.
+    assert_eq!(field_names(&s, &st), ["mode_shape_1", "mode_shape_2"]);
+    let e = s.extract_field_f32(&st, "von_mises_pa").unwrap_err();
+    assert_eq!(e.code(), "invalid_parameter");
+    let probe = s
+        .probe(
+            &st,
+            ProbeQuery {
+                points_m: vec![[0.07, 0.004, 0.008]],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(probe.points[0].von_mises_pa.is_none());
+    assert_eq!(probe.points[0].fields.len(), 2);
+
+    // With a load as well, the static stage keeps its own grade and the modal one is separate.
+    let st2 = s
+        .configure_study(&m, cantilever_spec(0.002), None)
+        .unwrap()
+        .study_id;
+    let both = s
+        .solve(
+            &st2,
+            SolveOptions {
+                modal_modes: 2,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert!(both.estimates.peak_von_mises_pa.is_some());
+    assert!(both.modal_confidence.is_some());
+    for (a, b) in both.modes.iter().zip(&sum.modes) {
+        assert!((a.frequency_hz - b.frequency_hz).abs() < 1e-6 * b.frequency_hz);
+    }
+}
+
+#[test]
+fn thermal_study_serves_heat_flux_that_matches_one_dimensional_conduction() {
+    let mut s = Session::new_cpu_only(512 * MIB);
+    let m = load_box(&mut s, "bar", [0.04, 0.01, 0.01]);
+    let mut spec = thermal_spec(0.00125);
+    spec.features = vec![
+        feat("hot", FeatureType::Temperature, &["x_min"], &[("T", 400.0)]),
+        feat(
+            "cold",
+            FeatureType::Temperature,
+            &["x_max"],
+            &[("T", 300.0)],
+        ),
+    ];
+    let k = spec
+        .solid_material
+        .as_ref()
+        .unwrap()
+        .thermal_conductivity_w_mk
+        .unwrap();
+    let st = s.configure_study(&m, spec, None).unwrap().study_id;
+    s.solve(&st, SolveOptions::default(), None).unwrap();
+    assert_eq!(
+        field_names(&s, &st),
+        ["temperature_k", "heat_flux_magnitude"]
+    );
+    let info = s.result_fields(&st).unwrap().remove(1);
+    assert_eq!(info.unit, "W/m^2");
+    // q = k dT / L everywhere in a bar with insulated sides.
+    let q = k * 100.0 / 0.04;
+    let probe = s
+        .probe(
+            &st,
+            ProbeQuery {
+                points_m: vec![[0.02, 0.005, 0.005], [0.01, 0.003, 0.006]],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for p in &probe.points {
+        let row = p
+            .fields
+            .iter()
+            .find(|f| f.name == "heat_flux_magnitude")
+            .unwrap();
+        let crate::FieldValue::Scalar(got) = row.value else {
+            panic!("heat flux is a scalar")
+        };
+        assert!((got - q).abs() < 0.02 * q, "q {got} vs {q} W/m^2");
+        assert_eq!(row.unit, "W/m^2");
+    }
+}
+
+/// The JSON-RPC route: `sprint_mesh` is one arm of an internally tagged enum, so its fields
+/// are buffered before they are deserialised and the integer keys of the face map arrive as
+/// JSON strings. They must parse, and a key that is not an integer must be refused.
+#[test]
+fn tagged_sprint_mesh_with_face_map_deserialises_from_json() {
+    let json = serde_json::json!({
+        "name": "plate",
+        "source": {
+            "kind": "sprint_mesh",
+            "payload": {
+                "vertices": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+                "indices": [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+                "face_pick_ids": [1, 2, 2, 12],
+                "face_id_to_entity_ref": { "1": "b1:F01", "2": "b1:F02", "12": "b1:F12" }
+            }
+        }
+    });
+    let text = serde_json::to_string(&json).unwrap();
+    let req: LoadGeometryRequest = serde_json::from_str(&text).unwrap();
+    let GeometrySourceSpec::SprintMesh { payload } = &req.source else {
+        panic!("expected a sprint_mesh source")
+    };
+    assert_eq!(payload.face_id_to_entity_ref.len(), 3);
+    assert_eq!(payload.face_id_to_entity_ref[&12], "b1:F12");
+    assert!(payload.vertices_in_mm);
+    // Also through `serde_json::Value`, the way the daemon dispatches RPC parameters.
+    let again: LoadGeometryRequest = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(again, req);
+    // And it round-trips.
+    let back: LoadGeometryRequest =
+        serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+    assert_eq!(back, req);
+
+    let mut bad = json;
+    bad["source"]["payload"]["face_id_to_entity_ref"] = serde_json::json!({ "one": "b1:F01" });
+    let e = serde_json::from_value::<LoadGeometryRequest>(bad).unwrap_err();
+    assert!(e.to_string().contains("one"), "{e}");
 }

@@ -2,6 +2,7 @@
 name = "blocks-engine"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 repository.workspace = true
 
@@ -16,6 +17,7 @@ blocks-puzzle.workspace = true
 blocks-solid.workspace = true
 blocks-thermal.workspace = true
 fidget.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

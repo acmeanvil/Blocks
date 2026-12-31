@@ -139,10 +139,88 @@ pub struct SprintMeshPayload {
     /// `face_id_to_entity_ref`).
     pub face_pick_ids: Vec<u32>,
     /// Maps `face_pick_id` -> persistent Sprint `EntityRef` (e.g. `1 -> "b1:F09"`).
+    #[serde(deserialize_with = "u32_keyed_map")]
     pub face_id_to_entity_ref: BTreeMap<u32, String>,
     /// Must agree with the manifest's `units.length` (`true` <-> `"mm"`, `false` <-> `"m"`).
     #[serde(default = "default_true")]
     pub vertices_in_mm: bool,
+}
+
+/// Deserialise a map whose keys are 32-bit integers.
+///
+/// JSON object keys are strings. serde_json converts them to integers when it deserialises a
+/// map directly, but not when the value was first buffered, which is what happens to every
+/// field of an internally tagged enum (the engine's `GeometrySourceSpec`). This reads the keys
+/// as either integers or decimal strings, so the payload parses the same way on both routes.
+/// A key that is not a plain decimal `u32`, or that appears twice, is an error.
+fn u32_keyed_map<'de, D>(de: D) -> std::result::Result<BTreeMap<u32, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Key(u32);
+    impl<'de> Deserialize<'de> for Key {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl Visitor<'_> for KeyVisitor {
+                type Value = Key;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a face pick id: a whole number from 0 to 4294967295")
+                }
+                fn visit_u64<E: Error>(self, v: u64) -> std::result::Result<Key, E> {
+                    u32::try_from(v)
+                        .map(Key)
+                        .map_err(|_| E::custom(format!("face pick id {v} does not fit in 32 bits")))
+                }
+                fn visit_i64<E: Error>(self, v: i64) -> std::result::Result<Key, E> {
+                    u32::try_from(v)
+                        .map(Key)
+                        .map_err(|_| E::custom(format!("face pick id {v} is not a 32-bit id")))
+                }
+                fn visit_str<E: Error>(self, v: &str) -> std::result::Result<Key, E> {
+                    // Plain decimal digits only: no sign, no spaces, no leading zeros that
+                    // would let two spellings name one id.
+                    let plain = !v.is_empty()
+                        && v.bytes().all(|b| b.is_ascii_digit())
+                        && (v == "0" || !v.starts_with('0'));
+                    plain
+                        .then(|| v.parse::<u32>().ok())
+                        .flatten()
+                        .map(Key)
+                        .ok_or_else(|| {
+                            E::custom(format!(
+                                "face_id_to_entity_ref key \"{v}\" is not a face pick id (a whole number from 0 to 4294967295)"
+                            ))
+                        })
+                }
+            }
+            de.deserialize_any(KeyVisitor)
+        }
+    }
+
+    struct MapVisitor;
+    impl<'de> Visitor<'de> for MapVisitor {
+        type Value = BTreeMap<u32, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map from face pick id to EntityRef")
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((Key(k), v)) = map.next_entry::<Key, String>()? {
+                if out.insert(k, v).is_some() {
+                    return Err(A::Error::custom(format!(
+                        "face_id_to_entity_ref lists face pick id {k} more than once"
+                    )));
+                }
+            }
+            Ok(out)
+        }
+    }
+    de.deserialize_map(MapVisitor)
 }
 
 fn default_true() -> bool {
@@ -800,7 +878,7 @@ pub fn hotspots_to_sprint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adr0101::{load_design_package_mesh, validate_package};
+    use crate::design_package::{load_design_package_mesh, validate_package};
     use crate::estimate::{EstimateScalars, ExportOptions, export_study_bundle};
     use blocks_core::{EstimatedUncertainty, GeometryResolutionReport};
     use blocks_geometry::GeometrySource;
@@ -887,9 +965,9 @@ mod tests {
             ExportOptions {
                 design_name: "bracket_v1",
                 part_name: "bracket",
-                part_kind: crate::adr0101::PartKind::Combined,
+                part_kind: crate::design_package::PartKind::Combined,
                 source_geometry_path: None,
-                parameters: vec![crate::adr0101::DesignParameter {
+                parameters: vec![crate::design_package::DesignParameter {
                     name: "thickness".into(),
                     value: 10.0,
                     unit: "mm".into(),
@@ -1388,5 +1466,44 @@ mod tests {
             serde_json::json!(["force_n", "pressure_mpa", "displacement_mm"])
         );
         assert_eq!(caps["units"]["length"], "mm");
+    }
+
+    #[test]
+    fn face_map_keys_parse_as_integers_directly_and_through_buffered_content() {
+        let json = r#"{
+            "vertices": [[0,0,0],[1,0,0],[0,1,0]],
+            "indices": [[0,1,2]],
+            "face_pick_ids": [7],
+            "face_id_to_entity_ref": {"7": "b1:F07", "4294967295": "b1:F99"}
+        }"#;
+        // Direct route (what /v1/sprint/verify uses).
+        let direct: SprintMeshPayload = serde_json::from_str(json).unwrap();
+        assert_eq!(direct.face_id_to_entity_ref[&7], "b1:F07");
+        assert_eq!(direct.face_id_to_entity_ref[&u32::MAX], "b1:F99");
+        // Buffered route (what an internally tagged enum such as the engine's
+        // `GeometrySourceSpec` does to its fields): keys arrive as strings.
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let buffered: SprintMeshPayload = serde_json::from_value(value).unwrap();
+        assert_eq!(buffered, direct);
+        // Round trip.
+        let back: SprintMeshPayload =
+            serde_json::from_str(&serde_json::to_string(&direct).unwrap()).unwrap();
+        assert_eq!(back, direct);
+
+        for bad in ["abc", "-1", "1.5", "", " 1", "01", "4294967296", "+3"] {
+            let j = json.replace("\"7\":", &format!("\"{bad}\":"));
+            let e = serde_json::from_str::<SprintMeshPayload>(&j)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("face pick id") || e.contains("32 bits"),
+                "key {bad:?}: {e}"
+            );
+            let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+            assert!(
+                serde_json::from_value::<SprintMeshPayload>(v).is_err(),
+                "key {bad:?}"
+            );
+        }
     }
 }

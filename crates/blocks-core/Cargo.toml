@@ -2,6 +2,7 @@
 name = "blocks-core"
 version.workspace = true
 edition.workspace = true
+publish = false
 license.workspace = true
 repository.workspace = true
 description = "Solver-neutral Analysis IR, materials, SI units, and ConfidenceReport for Blocks"

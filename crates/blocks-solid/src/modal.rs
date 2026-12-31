@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use blocks_core::{
     BlocksError, Result, check_cancelled, ensure_finite_f32, ensure_finite_f64, is_unconverged,
+    progress,
 };
 use blocks_gpu::WgpuBackend;
 use blocks_grid::BrickGrid;
@@ -24,6 +25,12 @@ pub struct ModeSummary {
     pub mode_number: usize,
     pub frequency_hz: f64,
     pub angular_freq_rad_s: f64,
+    /// Relative residual of the eigen-pair, `||K phi - lambda M phi||_{K^-1} / (sqrt(lambda)
+    /// ||phi||_M)` over the free degrees of freedom, evaluated in `f64`. It bounds the relative
+    /// error of `lambda` against the discrete model (so twice that of the frequency).
+    pub residual: f64,
+    /// `true` only when `residual` is below [`MODAL_RESIDUAL_TOLERANCE`].
+    pub converged: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -31,10 +38,11 @@ pub struct ModalResult {
     pub modes: Vec<ModeSummary>,
     /// Mass-normalized mode shapes (`n_modes` vectors, each of length `3 * num_nodes`).
     pub mode_shapes: Vec<Vec<f32>>,
+    /// Integer grid coordinates of the nodes the shapes are given at (same order).
+    pub node_grid_coords: Vec<[u32; 3]>,
     pub subspace_iterations: usize,
-    /// `true` only when the requested eigenvalues changed by less than
-    /// [`MODAL_EIGEN_TOLERANCE`] between the last two subspace iterations **and** every inner
-    /// `K⁻¹` solve of the last iteration met its tolerance.
+    /// `true` only when every requested mode met [`MODAL_RESIDUAL_TOLERANCE`] (each mode's own
+    /// verdict is in [`ModeSummary::converged`]).
     pub converged: bool,
     /// Largest relative eigenvalue change between the last two subspace iterations.
     pub max_eigen_rel_change: f64,
@@ -50,7 +58,14 @@ pub use blocks_core::MAX_MODAL_MODES;
 pub const MODAL_EIGEN_TOLERANCE: f64 = 1e-3;
 /// Relative residual required of each inner `K y = M x` solve.
 pub const MODAL_INNER_TOLERANCE: f64 = 1e-5;
-const MODAL_MAX_SUBSPACE_ITERATIONS: usize = 16;
+/// Eigen-pair residual below which a mode is reported as converged: the eigenvalue is then
+/// within 1% (the frequency within 0.5%) of the discrete model's, and in practice far closer
+/// because the eigenvalue error is second order in the residual.
+pub const MODAL_RESIDUAL_TOLERANCE: f64 = 1e-2;
+const MODAL_MAX_SUBSPACE_ITERATIONS: usize = 24;
+/// Extra subspace vectors carried beyond the requested modes; mode `k` converges at the rate
+/// `lambda_k / lambda_(n + GUARD + 1)` per iteration.
+const MODAL_GUARD_VECTORS: usize = 4;
 const MODAL_INNER_MAX_ITERATIONS: usize = 80;
 
 pub struct ModalSolver;
@@ -94,7 +109,7 @@ impl ModalSolver {
                 "model has {n_free} free DOFs, fewer than the {n_modes} modes requested"
             )));
         }
-        let m_sub = (n_modes + 3).min(n_free);
+        let m_sub = (n_modes + MODAL_GUARD_VECTORS).min(n_free);
 
         // Assemble lumped diagonal nodal mass M_i = sum_{e∋i} (rho * v_e * h^3 / 8)
         let h3 = (grid.voxel_size as f64).powi(3);
@@ -127,35 +142,43 @@ impl ModalSolver {
             })
             .transpose()?;
 
-        // Deterministic linearly-independent initial subspace vectors (low-order spatial polynomials)
+        // Deterministic start vectors with no preferred axis: every displacement component
+        // gets each low-order polynomial of the body-normalised coordinates in turn, plus a
+        // fixed pseudo-random part so that no start vector is orthogonal to a mode by symmetry.
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for nc in &fine.node_coords {
+            for a in 0..3 {
+                lo[a] = lo[a].min(nc[a] as f32);
+                hi[a] = hi[a].max(nc[a] as f32);
+            }
+        }
         let mut x_vecs: Vec<Vec<f32>> = (0..m_sub)
             .map(|k| {
                 let mut v = vec![0.0f32; n_dofs];
+                let (comp, poly) = (k % 3, k / 3);
                 for (nid, &nc) in fine.node_coords.iter().enumerate() {
-                    let x = nc[0] as f32 + 1.0;
-                    let y = nc[1] as f32 + 1.0;
-                    let z = nc[2] as f32 + 1.0;
-                    let d = nid * 3;
-                    let (vx, vy, vz) = match k % 6 {
-                        0 => (0.0, x, 0.0),
-                        1 => (0.0, 0.0, x),
-                        2 => (0.0, x * x, y),
-                        3 => (0.0, -z * x, y * x),  // torsion-like
-                        4 => (x, y * 0.1, z * 0.1), // axial
-                        _ => (
-                            y,
-                            (x * 0.17 * (k as f32)).sin(),
-                            (x * 0.13 * (k as f32)).cos(),
-                        ),
+                    let c: [f32; 3] = std::array::from_fn(|a| {
+                        2.0 * (nc[a] as f32 - lo[a]) / (hi[a] - lo[a]).max(1.0) - 1.0
+                    });
+                    let p = match poly {
+                        0 => 1.0,
+                        1 => c[0],
+                        2 => c[1],
+                        3 => c[2],
+                        4 => c[0] * c[0] + c[1] * c[1] + c[2] * c[2],
+                        _ => c[0] * c[1] + c[1] * c[2] + c[2] * c[0],
                     };
-                    if !fine.constrained[d] {
-                        v[d] = vx;
-                    }
-                    if !fine.constrained[d + 1] {
-                        v[d + 1] = vy;
-                    }
-                    if !fine.constrained[d + 2] {
-                        v[d + 2] = vz;
+                    for a in 0..3 {
+                        let d = nid * 3 + a;
+                        if fine.constrained[d] {
+                            continue;
+                        }
+                        let noise = start_noise(d as u64, k as u64);
+                        v[d] = if a == comp {
+                            p + 0.25 * noise
+                        } else {
+                            0.25 * noise
+                        };
                     }
                 }
                 v
@@ -168,8 +191,14 @@ impl ModalSolver {
         let mut sub_iters = 0usize;
         let mut max_rel_change = f64::INFINITY;
         let mut max_inner_residual = 0.0f64;
+        let mut mode_residuals = vec![f64::INFINITY; n_modes];
 
-        for iter in 1..=MODAL_MAX_SUBSPACE_ITERATIONS {
+        // `K x_k` of the current Ritz vectors (empty before the first Rayleigh-Ritz step).
+        let mut kx_vecs: Vec<Vec<f64>> = Vec::new();
+
+        // One pass more than the iteration budget: the last pass only measures the residuals
+        // of the final Ritz pairs, so every reported mode has a measured residual.
+        for iter in 1..=MODAL_MAX_SUBSPACE_ITERATIONS + 1 {
             sub_iters = iter;
             max_inner_residual = 0.0;
             // 1. Inverse iteration: solve K * Y_j = M * X_j (warm-started with GMG-PCG!)
@@ -181,6 +210,7 @@ impl ModalSolver {
                     .map(|(&xi, &mi)| (mi * xi as f64) as f32)
                     .collect();
                 check_cancelled(cancel, "modal subspace iteration")?;
+                // The inner PCG reports its own iterations under this stage.
                 let (yj, outcome) = hier.solve_pcg(
                     &rhs,
                     None,
@@ -191,6 +221,43 @@ impl ModalSolver {
                 )?;
                 max_inner_residual = max_inner_residual.max(outcome.relative_residual);
                 y_vecs.push(yj);
+            }
+
+            // Residual of the current Ritz pairs `(lambda_k, x_k)`. With `r = K x - lambda M x`
+            // the inverse-iteration vector just computed gives `K^-1 r = x - lambda y`, so
+            // `||r||_{K^-1}^2 = r . (x - lambda y)` costs no extra solve. Measured in this norm
+            // (the one the eigenvalue error bound uses) the residual is not swamped by the
+            // f32 rounding of the vectors, which a plain 2-norm of `r` would mostly measure.
+            if !kx_vecs.is_empty() {
+                for k in 0..n_modes {
+                    let lambda = final_eigs[k];
+                    let (x, y, kx) = (&x_vecs[k], &y_vecs[k], &kx_vecs[k]);
+                    let (rr, xmx) = (0..n_dofs)
+                        .into_par_iter()
+                        .filter(|&d| mass_diag[d] > 0.0)
+                        .map(|d| {
+                            let (xd, yd) = (x[d] as f64, y[d] as f64);
+                            let r = kx[d] - lambda * mass_diag[d] * xd;
+                            (r * (xd - lambda * yd), mass_diag[d] * xd * xd)
+                        })
+                        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+                    mode_residuals[k] = if lambda > 0.0 && xmx > 0.0 {
+                        (rr.abs() / (lambda * xmx)).sqrt()
+                    } else {
+                        f64::INFINITY
+                    };
+                }
+                let worst = mode_residuals.iter().copied().fold(0.0f64, f64::max);
+                progress::report(
+                    "modal_subspace",
+                    iter - 1,
+                    Some(MODAL_MAX_SUBSPACE_ITERATIONS),
+                    Some(worst),
+                );
+                if worst < MODAL_RESIDUAL_TOLERANCE || iter > MODAL_MAX_SUBSPACE_ITERATIONS {
+                    sub_iters = iter - 1;
+                    break;
+                }
             }
 
             // 2. M-orthonormalize Y so projected M_sub = I!
@@ -243,6 +310,21 @@ impl ModalSolver {
                 next_x.push(v);
             }
             x_vecs = next_x;
+            // `K x` of the requested Ritz vectors, exact in f64 from the products `K y_r`.
+            kx_vecs = order
+                .iter()
+                .take(n_modes)
+                .map(|&col| {
+                    (0..n_dofs)
+                        .into_par_iter()
+                        .map(|d| {
+                            (0..m_sub)
+                                .map(|r| q_mat[r * m_sub + col] * ky_vecs[r][d])
+                                .sum::<f64>()
+                        })
+                        .collect()
+                })
+                .collect();
 
             if iter >= 2 {
                 max_rel_change = (0..n_modes)
@@ -252,9 +334,6 @@ impl ModalSolver {
                         (e_new - e_old).abs() / e_new.max(1e-12)
                     })
                     .fold(0.0f64, f64::max);
-                if max_rel_change < MODAL_EIGEN_TOLERANCE {
-                    break;
-                }
             }
             prev_eigs.copy_from_slice(&final_eigs[..n_modes]);
         }
@@ -267,6 +346,8 @@ impl ModalSolver {
                     mode_number: k + 1,
                     frequency_hz: freq,
                     angular_freq_rad_s: omega,
+                    residual: mode_residuals[k],
+                    converged: !is_unconverged(mode_residuals[k], MODAL_RESIDUAL_TOLERANCE),
                 }
             })
             .collect();
@@ -274,12 +355,12 @@ impl ModalSolver {
         for shape in x_vecs.iter().take(n_modes) {
             ensure_finite_f32("mode shape", shape)?;
         }
-        let converged = !is_unconverged(max_rel_change, MODAL_EIGEN_TOLERANCE)
-            && !is_unconverged(max_inner_residual, MODAL_INNER_TOLERANCE);
+        let converged = modes.iter().all(|m| m.converged);
 
         Ok(ModalResult {
             modes,
             mode_shapes: x_vecs.into_iter().take(n_modes).collect(),
+            node_grid_coords: fine.node_coords.clone(),
             subspace_iterations: sub_iters,
             converged,
             max_eigen_rel_change: max_rel_change,
@@ -287,6 +368,19 @@ impl ModalSolver {
             solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
     }
+}
+
+/// Fixed pseudo-random value in `[-1, 1]` for degree of freedom `d` of start vector `k`
+/// (SplitMix64 finaliser): reproducible on every platform.
+fn start_noise(d: u64, k: u64) -> f32 {
+    let mut z = d
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(k.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add(0x94D0_49BB_1331_11EB);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
 }
 
 fn m_dot(a: &[f32], b: &[f32], m: &[f64]) -> f64 {

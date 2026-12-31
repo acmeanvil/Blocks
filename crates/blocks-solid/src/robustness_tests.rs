@@ -640,8 +640,11 @@ fn pressure_in_a_bore_applies_p_times_the_bore_area_radially_and_no_net_force() 
     );
     let area = 2.0 * std::f64::consts::PI * BORE_R as f64 * BORE_T as f64;
     // As on the incline the residual is the voxel body's own rim/staircase error: 2% needs the
-    // bore radius about 8 voxels; 5 voxels is held to 4%.
-    for (h, tol) in [(0.0005f32, 0.02), (0.001, 0.02), (0.0016, 0.04)] {
+    // bore radius about 8 voxels; 5 voxels is held to 4%. The spacings divide the plate
+    // thickness: the loaded bore is as long as the voxel body is thick, so a thickness of
+    // 7.5 voxels (h = 0.0016) is represented by 8 layers and carries 5% more force than the
+    // CAD bore. That is the half-voxel surface location limit, not a load-assembly error.
+    for (h, tol) in [(0.0005f32, 0.02), (0.001, 0.02), (0.0015, 0.04)] {
         let grid = BrickGrid::build(&body, h, DomainMode::SolidOnly).unwrap();
         let p = 5.0e5f64;
         let hier = SolidHierarchy::build(

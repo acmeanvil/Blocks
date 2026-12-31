@@ -379,20 +379,6 @@ fn prolongate_add(
     });
 }
 
-#[inline]
-fn dot_f64_cpu(a: &[f32], b: &[f32]) -> f64 {
-    a.par_chunks(BRICK_VOL)
-        .zip(b.par_chunks(BRICK_VOL))
-        .map(|(ca, cb)| {
-            let mut s = 0.0f64;
-            for (&x, &y) in ca.iter().zip(cb.iter()) {
-                s += (x as f64) * (y as f64);
-            }
-            s
-        })
-        .sum()
-}
-
 /// Largest brick count whose coarsest (one cell per brick) level is solved by dense Cholesky.
 pub const COARSE_CHOLESKY_MAX_BRICKS: usize = 1024;
 
@@ -482,6 +468,16 @@ impl ThermalSolver {
         Self::solve_cancellable(grid, problem, initial_guess, prev_transient_temp, gpu, None)
     }
 
+    /// The solver as it was before N-22, with the Krylov vectors stored and the operator
+    /// applied in `f32`. Kept only so that a test can show what the `f64` outer loop fixes.
+    #[doc(hidden)]
+    pub fn solve_legacy_f32_accumulation(
+        grid: &BrickGrid,
+        problem: &ThermalProblem,
+    ) -> Result<ThermalResult> {
+        Self::solve_impl(grid, problem, None, None, None, None, true)
+    }
+
     /// [`Self::solve`] with cooperative cancellation, polled once per PCG iteration.
     pub fn solve_cancellable(
         grid: &BrickGrid,
@@ -490,6 +486,26 @@ impl ThermalSolver {
         prev_transient_temp: Option<&[f32]>,
         gpu: Option<&WgpuBackend>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<ThermalResult> {
+        Self::solve_impl(
+            grid,
+            problem,
+            initial_guess,
+            prev_transient_temp,
+            gpu,
+            cancel,
+            false,
+        )
+    }
+
+    fn solve_impl(
+        grid: &BrickGrid,
+        problem: &ThermalProblem,
+        initial_guess: Option<&[f32]>,
+        prev_transient_temp: Option<&[f32]>,
+        gpu: Option<&WgpuBackend>,
+        cancel: Option<&AtomicBool>,
+        legacy_f32: bool,
     ) -> Result<ThermalResult> {
         let t0 = Instant::now();
         problem.validate()?;
@@ -649,39 +665,89 @@ impl ThermalSolver {
             u0
         };
 
-        // Hybrid PCG outer loop (f64 exact scalar reductions!)
+        // PCG outer loop in f64 (N-22): iterate, residual, search direction and every
+        // reduction are f64; only the V-cycle preconditioner runs in f32. With `legacy_f32`
+        // (kept to demonstrate the defect in a test) the vectors are stored and the operator
+        // applied in f32 as before, and the recurrence residual is believed.
         let usable_guess =
             initial_guess.filter(|g| g.len() == n && g.iter().all(|v| v.is_finite()));
         let warm_start_used = usable_guess.is_some();
-        let mut x = match usable_guess {
-            Some(g) => g.to_vec(),
-            None => vec![0.0f32; n],
+        let to64 = |v: &[f32]| -> Vec<f64> { v.par_iter().map(|&a| a as f64).collect() };
+        let to32 = |v: &[f64]| -> Vec<f32> { v.par_iter().map(|&a| a as f32).collect() };
+        let dot = |a: &[f64], b: &[f64]| -> f64 {
+            a.par_chunks(BRICK_VOL)
+                .zip(b.par_chunks(BRICK_VOL))
+                .map(|(ca, cb)| ca.iter().zip(cb).map(|(&x, &y)| x * y).sum::<f64>())
+                .sum()
         };
-        let mut ax = vec![0.0f32; n];
-        apply_fine(&x, &mut ax)?;
+        // `A v`: exact f64 on the CPU; through the f32 operator on the GPU or in legacy mode.
+        let apply_any = |v: &[f64], out: &mut [f64]| -> Result<()> {
+            if legacy_f32 || gpu_op.is_some() {
+                let mut o32 = vec![0.0f32; n];
+                apply_fine(&to32(v), &mut o32)?;
+                out.par_iter_mut()
+                    .zip(o32.par_iter())
+                    .for_each(|(o, &a)| *o = a as f64);
+            } else {
+                sys.apply_cpu_f64(grid, v, out);
+            }
+            Ok(())
+        };
+        let store = |v: &mut [f64]| {
+            if legacy_f32 {
+                v.par_iter_mut().for_each(|a| *a = (*a as f32) as f64);
+            }
+        };
+        let rhs_legacy;
+        let rhs64: &[f64] = if legacy_f32 {
+            rhs_legacy = to64(&sys.rhs);
+            &rhs_legacy
+        } else {
+            &sys.rhs_f64
+        };
+        let true_residual = |x: &[f64], r: &mut [f64]| -> Result<()> {
+            if legacy_f32 {
+                apply_any(x, r)?;
+            } else {
+                sys.apply_cpu_f64(grid, x, r);
+            }
+            r.par_iter_mut()
+                .zip(rhs64.par_iter())
+                .for_each(|(ri, &bi)| *ri = bi - *ri);
+            Ok(())
+        };
+        let mut x: Vec<f64> = match usable_guess {
+            Some(g) => to64(g),
+            None => vec![0.0f64; n],
+        };
+        let mut r = vec![0.0f64; n];
+        true_residual(&x, &mut r)?;
+        store(&mut r);
 
-        let mut r: Vec<f32> = sys
-            .rhs
-            .par_iter()
-            .zip(ax.par_iter())
-            .map(|(&bi, &axi)| bi - axi)
-            .collect();
-
-        let rhs_norm = dot_f64_cpu(&sys.rhs, &sys.rhs).sqrt().max(1e-20);
-        let mut rel_res = dot_f64_cpu(&r, &r).sqrt() / rhs_norm;
+        let rhs_norm = dot(rhs64, rhs64).sqrt().max(1e-20);
+        let mut rel_res = dot(&r, &r).sqrt() / rhs_norm;
         let mut iters = 0usize;
 
         if is_unconverged(rel_res, problem.relative_tolerance) {
-            let mut z = v_cycle(&r);
+            let mut z = to64(&v_cycle(&to32(&r)));
             let mut p = z.clone();
-            let mut rz = dot_f64_cpu(&r, &z);
-            let mut ap = vec![0.0f32; n];
+            let mut rz = dot(&r, &z);
+            let mut ap = vec![0.0f64; n];
+            // Residual replacements done because the recurrence residual had drifted from the
+            // true one; a few are normal with the f32 GPU operator, many mean it has stalled.
+            let mut replacements = 0usize;
 
             for iter in 1..=problem.max_iterations {
                 check_cancelled(cancel, "thermal PCG iteration")?;
+                blocks_core::progress::report(
+                    "thermal_pcg",
+                    iter - 1,
+                    Some(problem.max_iterations),
+                    Some(rel_res),
+                );
                 iters = iter;
-                apply_fine(&p, &mut ap)?;
-                let pap = dot_f64_cpu(&p, &ap);
+                apply_any(&p, &mut ap)?;
+                let pap = dot(&p, &ap);
                 if !pap.is_finite() || !rz.is_finite() {
                     return Err(BlocksError::NonFiniteResult(format!(
                         "thermal PCG broke down at iteration {iter}: p'Ap = {pap}, r'z = {rz}"
@@ -691,39 +757,61 @@ impl ThermalSolver {
                     break;
                 }
                 let alpha = rz / pap;
-                let alpha_f = alpha as f32;
-                x.par_iter_mut().zip(p.par_iter()).for_each(|(xi, &pi)| {
-                    *xi += alpha_f * pi;
-                });
-                r.par_iter_mut().zip(ap.par_iter()).for_each(|(ri, &api)| {
-                    *ri -= alpha_f * api;
-                });
+                x.par_iter_mut()
+                    .zip(p.par_iter())
+                    .for_each(|(xi, &pi)| *xi += alpha * pi);
+                r.par_iter_mut()
+                    .zip(ap.par_iter())
+                    .for_each(|(ri, &api)| *ri -= alpha * api);
+                store(&mut x);
+                store(&mut r);
 
-                rel_res = dot_f64_cpu(&r, &r).sqrt() / rhs_norm;
+                rel_res = dot(&r, &r).sqrt() / rhs_norm;
                 if !rel_res.is_finite() {
                     return Err(BlocksError::NonFiniteResult(format!(
                         "thermal PCG residual became {rel_res} at iteration {iter}"
                     )));
                 }
+                let mut restarted = false;
                 if is_converged(rel_res, problem.relative_tolerance) {
-                    break;
+                    if legacy_f32 {
+                        break;
+                    }
+                    // Believe only the true residual `b - A x`.
+                    true_residual(&x, &mut r)?;
+                    rel_res = dot(&r, &r).sqrt() / rhs_norm;
+                    if is_converged(rel_res, problem.relative_tolerance) || replacements >= 8 {
+                        break;
+                    }
+                    replacements += 1;
+                    restarted = true;
                 }
-                z = v_cycle(&r);
-                let rz_new = dot_f64_cpu(&r, &z);
+                z = to64(&v_cycle(&to32(&r)));
+                let rz_new = dot(&r, &z);
                 if rz.abs() < 1e-30 {
                     break;
                 }
-                let beta = (rz_new / rz) as f32;
+                let beta = if restarted { 0.0 } else { rz_new / rz };
                 p.par_iter_mut().zip(z.par_iter()).for_each(|(pi, &zi)| {
                     *pi = zi + beta * *pi;
                 });
+                store(&mut p);
                 rz = rz_new;
             }
+            if !legacy_f32 {
+                // The reported residual is always the true one.
+                true_residual(&x, &mut r)?;
+                rel_res = dot(&r, &r).sqrt() / rhs_norm;
+            }
         }
+        // Heat flows are differences of temperatures; they are taken from the f64 iterate,
+        // before it is rounded to the f32 field that is stored.
+        let x64 = x;
+        let x = to32(&x64);
         ensure_finite_f32("temperature field", &x)?;
         ensure_finite_scalar("thermal relative residual", rel_res)?;
 
-        let (min_t, max_t, conv_loss, dir_in) = compute_thermal_metrics(problem, &sys, &x)?;
+        let (min_t, max_t, conv_loss, dir_in) = compute_thermal_metrics(problem, &sys, &x64)?;
 
         let converged = is_converged(rel_res, problem.relative_tolerance);
         let mut flags = Vec::new();
@@ -815,7 +903,7 @@ pub(crate) fn boundary_area_flags(sys: &ThermalSystemData) -> Vec<PhysicsFlag> {
 fn compute_thermal_metrics(
     problem: &ThermalProblem,
     sys: &ThermalSystemData,
-    t: &[f32],
+    t: &[f64],
 ) -> Result<(f64, f64, f64, f64)> {
     let mut min_t = f64::INFINITY;
     let mut max_t = f64::NEG_INFINITY;
@@ -824,7 +912,6 @@ fn compute_thermal_metrics(
         if sys.active_vol[i] <= 0.0 {
             continue;
         }
-        let ti = ti as f64;
         if !ti.is_finite() {
             return Err(BlocksError::NonFiniteResult(format!(
                 "temperature of voxel {i} is {ti}"
@@ -842,7 +929,7 @@ fn compute_thermal_metrics(
     let mut conv_loss = 0.0f64;
     let mut dir_in = 0.0f64;
     for patch in &sys.boundary_patches {
-        let ti = t[patch.voxel] as f64;
+        let ti = t[patch.voxel];
         for bc in &problem.bcs {
             match *bc {
                 ThermalBc::Convection {

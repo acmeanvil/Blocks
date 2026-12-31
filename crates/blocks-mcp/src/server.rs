@@ -15,9 +15,14 @@
 //!
 //! `blocks_solve` is the one long-running tool. While it runs:
 //! - if the request carried `_meta.progressToken`, the server sends `notifications/progress`
-//!   about once a second. The engine reports no stage or percentage, so `progress` is the
-//!   number of whole seconds elapsed and there is no `total`; the message says what is known
-//!   (elapsed time, and in remote mode whether the daemon job is queued or running);
+//!   about once a second. `progress` is the number of whole seconds elapsed and there is no
+//!   `total`. In remote mode the daemon job's `progress` object (phase, iteration,
+//!   max_iterations, residual, fraction; `null` where the solver reported nothing) is passed
+//!   on in `_meta.blocks_progress` and spelled out in the message, with whether the job is
+//!   queued or running. In local mode the same object is built from the engine's own
+//!   progress reports. Nothing is estimated in either mode: a completed fraction exists only
+//!   where the solver has a known step count (the fluid time stepping), and the inner linear
+//!   solves of a modal analysis are reported by phase alone;
 //! - a `notifications/cancelled` naming the request, or a `blocks_cancel` tool call, stops it.
 //!   A solve cancelled by notification gets no response (as the protocol asks); one cancelled
 //!   by `blocks_cancel` returns a `cancelled` tool error.
@@ -37,12 +42,18 @@ use blocks_core::{
     Aabb, BlocksError, Feature, Material, Physics, Result, SolverSettings, StudySpec,
 };
 use blocks_engine::{LoadGeometryRequest, ProbeQuery, Session, SolveOptions};
+use blocksd::fields::{contain_results_export, export_results, list_study_fields};
 use blocksd::paths::{
     ContainedOpError, WorkspaceRoots, contain_export, contain_geometry_source, export_contained,
 };
 use blocksd::{IpcCallError, IpcClient};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::tools::{
+    CancelArgs, CompareArgs, ExportResultsArgs, ExportStudyBundleArgs, ProbeArgs, SolveArgs,
+    StudyArgs, input_schema, output_schema,
+};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -202,19 +213,56 @@ pub struct CallContext<'a> {
 }
 
 impl CallContext<'_> {
-    fn progress(&mut self, elapsed: Duration, message: String) {
+    /// Send one `notifications/progress`. `progress` is the whole seconds elapsed (so it never
+    /// decreases) and no `total` is sent. `reported` is what the solver itself said (a daemon
+    /// job's `progress` object: phase, iteration, max_iterations, residual, fraction), passed
+    /// on untouched in `_meta.blocks_progress` and spelled out in the message; values the
+    /// solver did not report stay `null` and are left out of the message.
+    fn progress(&mut self, elapsed: Duration, message: String, reported: Option<&Value>) {
         if let Some(token) = &self.progress_token {
+            let reported = reported.filter(|r| r.is_object());
+            let message = match reported.map(describe_progress) {
+                Some(detail) if !detail.is_empty() => format!("{message}; {detail}"),
+                _ => message,
+            };
+            let mut params = json!({
+                "progressToken": token,
+                "progress": elapsed.as_secs(),
+                "message": message,
+            });
+            if let Some(r) = reported {
+                params["_meta"] = json!({ "blocks_progress": r });
+            }
             (self.notify)(json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/progress",
-                "params": {
-                    "progressToken": token,
-                    "progress": elapsed.as_secs(),
-                    "message": message,
-                }
+                "params": params,
             }));
         }
     }
+}
+
+/// Words for a job `progress` object, using only the members that are numbers.
+fn describe_progress(p: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(phase) = p.get("phase").and_then(Value::as_str) {
+        parts.push(format!("phase {phase}"));
+    }
+    match (
+        p.get("iteration").and_then(Value::as_u64),
+        p.get("max_iterations").and_then(Value::as_u64),
+    ) {
+        (Some(i), Some(max)) => parts.push(format!("iteration {i} of at most {max}")),
+        (Some(i), None) => parts.push(format!("iteration {i}")),
+        _ => {}
+    }
+    if let Some(r) = p.get("residual").and_then(Value::as_f64) {
+        parts.push(format!("residual {r:.3e}"));
+    }
+    if let Some(f) = p.get("fraction").and_then(Value::as_f64) {
+        parts.push(format!("{:.0}% done", f * 100.0));
+    }
+    parts.join(", ")
 }
 
 /// Connection to a `blocksd` socket that re-establishes itself when the daemon has gone away.
@@ -227,6 +275,8 @@ struct RemoteDaemon {
     /// from 1 again, so an old id could silently name a *different* model; calls that use one
     /// are refused here until the daemon issues that id again.
     stale_ids: HashSet<String>,
+    /// How many times the connection was lost and had to be re-established.
+    reconnects: u64,
 }
 
 /// Top-level RPC parameter keys that carry a model or study id.
@@ -239,10 +289,12 @@ impl RemoteDaemon {
             client: Some(client),
             known_ids: HashSet::new(),
             stale_ids: HashSet::new(),
+            reconnects: 0,
         }
     }
 
     fn mark_reconnected(&mut self) {
+        self.reconnects += 1;
         let known = std::mem::take(&mut self.known_ids);
         self.stale_ids.extend(known);
     }
@@ -298,15 +350,35 @@ impl RemoteDaemon {
         let started = Instant::now();
         let mut last_progress = Instant::now();
         let mut cancel_sent = false;
+        let connection = self.reconnects;
+        // A job lives in one daemon process. If the connection had to be re-established while
+        // waiting, that process is gone (or was replaced) and the job with it: say exactly
+        // that, instead of passing on the new daemon's "unknown job_id".
+        let lost = |job_id: &str| {
+            ToolError::new(
+                "daemon_restarted",
+                format!(
+                    "blocksd went away while solve job {job_id} was running, so the solve was lost and no result exists. Models and studies loaded before the restart are gone too: load the geometry, configure the study and solve again"
+                ),
+            )
+        };
         loop {
             if cancel.load(Ordering::SeqCst) && !cancel_sent {
-                self.call("job_cancel", json!({ "job_id": job_id }))?;
+                let sent = self.call("job_cancel", json!({ "job_id": job_id }));
+                if self.reconnects != connection {
+                    return Err(lost(&job_id));
+                }
+                sent?;
                 cancel_sent = true;
             }
-            let status = self.call(
+            let polled = self.call(
                 "job_result",
                 json!({ "job_id": job_id, "wait_ms": REMOTE_POLL_MS }),
-            )?;
+            );
+            if self.reconnects != connection {
+                return Err(lost(&job_id));
+            }
+            let status = polled?;
             let state = status.get("state").and_then(Value::as_str).unwrap_or("");
             match state {
                 "succeeded" => {
@@ -339,6 +411,7 @@ impl RemoteDaemon {
                         "blocksd job {job_id} is {state}; {} s elapsed",
                         elapsed.as_secs()
                     ),
+                    status.get("progress"),
                 );
             }
         }
@@ -641,12 +714,7 @@ impl McpServer {
                 cancel_tool(&self.hub, socket.as_deref(), args)
             }
             "blocks_drop_study" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Args {
-                    study_id: String,
-                }
-                let a: Args = serde_json::from_value(args)
+                let a: StudyArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::invalid_args("blocks_drop_study", e))?;
                 match &mut self.backend {
                     Backend::Local(sess) => {
@@ -730,26 +798,7 @@ impl McpServer {
                 }
             }
             "blocks_solve" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Args {
-                    study_id: String,
-                    #[serde(default)]
-                    voxel_size_m: Option<f32>,
-                    #[serde(default)]
-                    modal_modes: usize,
-                    #[serde(default)]
-                    fluid_max_steps: Option<usize>,
-                    #[serde(default)]
-                    fluid_sequenced: bool,
-                    #[serde(default)]
-                    enable_sbm: bool,
-                    #[serde(default)]
-                    enable_agfem: bool,
-                    #[serde(default)]
-                    refine_hotspots: usize,
-                }
-                let a: Args = serde_json::from_value(args)
+                let a: SolveArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::invalid_args("blocks_solve", e))?;
                 let opts = SolveOptions {
                     voxel_size_m: a.voxel_size_m,
@@ -780,18 +829,7 @@ impl McpServer {
                 outcome
             }
             "blocks_probe" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Args {
-                    study_id: String,
-                    #[serde(default)]
-                    points_m: Vec<[f32; 3]>,
-                    #[serde(default)]
-                    regions: Vec<String>,
-                    #[serde(default)]
-                    top_k_hotspots: usize,
-                }
-                let a: Args = serde_json::from_value(args)
+                let a: ProbeArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::invalid_args("blocks_probe", e))?;
                 let query = ProbeQuery {
                     points_m: a.points_m,
@@ -805,14 +843,34 @@ impl McpServer {
                     }
                 }
             }
-            "blocks_compare" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Args {
-                    study_a: String,
-                    study_b: String,
+            "blocks_list_fields" => {
+                let a: StudyArgs = serde_json::from_value(args)
+                    .map_err(|e| ToolError::invalid_args("blocks_list_fields", e))?;
+                match &mut self.backend {
+                    Backend::Local(sess) => to_val(list_study_fields(sess, &a.study_id)?),
+                    Backend::Remote(cli) => {
+                        cli.call("list_fields", json!({ "study_id": a.study_id }))
+                    }
                 }
-                let a: Args = serde_json::from_value(args)
+            }
+            "blocks_export_results" => {
+                let a: ExportResultsArgs = serde_json::from_value(args)
+                    .map_err(|e| ToolError::invalid_args("blocks_export_results", e))?;
+                let dest = contain_results_export(&self.roots, &a.out_dir, a.overwrite)?;
+                match &mut self.backend {
+                    Backend::Local(sess) => to_val(export_results(sess, &a.study_id, &dest)?),
+                    Backend::Remote(cli) => cli.call(
+                        "export_results",
+                        json!({
+                            "study_id": a.study_id,
+                            "out_dir": dest.out_dir,
+                            "overwrite": a.overwrite,
+                        }),
+                    ),
+                }
+            }
+            "blocks_compare" => {
+                let a: CompareArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::invalid_args("blocks_compare", e))?;
                 match &mut self.backend {
                     Backend::Local(sess) => to_val(sess.compare(&a.study_a, &a.study_b)?),
@@ -823,19 +881,7 @@ impl McpServer {
                 }
             }
             "blocks_export_study_bundle" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Args {
-                    study_id: String,
-                    out_dir: PathBuf,
-                    #[serde(default)]
-                    design_name: Option<String>,
-                    #[serde(default = "default_true")]
-                    write_vti: bool,
-                    #[serde(default)]
-                    overwrite: bool,
-                }
-                let a: Args = serde_json::from_value(args)
+                let a: ExportStudyBundleArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::invalid_args("blocks_export_study_bundle", e))?;
                 let dest = contain_export(&self.roots, &a.out_dir, a.overwrite)?;
                 match &mut self.backend {
@@ -878,18 +924,29 @@ fn solve_local(
     ctx: &mut CallContext<'_>,
 ) -> ToolResult {
     let started = Instant::now();
+    // Latest report from the engine, in the shape of the daemon's job `progress` object.
+    let latest: Mutex<Option<Value>> = Mutex::new(None);
     let joined = std::thread::scope(|scope| {
         let session: &mut Session = sess;
-        let worker = scope.spawn(move || session.solve(study_id, opts, Some(cancel)));
+        let latest = &latest;
+        let worker = scope.spawn(move || {
+            let report = |p: &blocks_engine::SolveProgress| {
+                let v = serde_json::to_value(blocksd::rpc::job_progress_from_engine(p)).ok();
+                *latest.lock().unwrap_or_else(|e| e.into_inner()) = v;
+            };
+            session.solve_with_progress(study_id, opts, Some(cancel), Some(&report))
+        });
         let mut last_progress = Instant::now();
         while !worker.is_finished() {
             std::thread::sleep(Duration::from_millis(20).min(every));
             if last_progress.elapsed() >= every {
                 last_progress = Instant::now();
                 let elapsed = started.elapsed();
+                let reported = latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 ctx.progress(
                     elapsed,
                     format!("solving {study_id}; {} s elapsed", elapsed.as_secs()),
+                    reported.as_ref(),
                 );
             }
         }
@@ -922,14 +979,8 @@ fn no_args(tool: &str, args: Value) -> std::result::Result<(), ToolError> {
 /// `blocks_cancel`: stop the solve this server is running, or (remote mode, with `job_id`)
 /// cancel a `blocksd` job by id over a fresh connection.
 fn cancel_tool(hub: &CancelHub, socket: Option<&Path>, args: Value) -> ToolResult {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        #[serde(default)]
-        job_id: Option<String>,
-    }
     let args = if args.is_null() { json!({}) } else { args };
-    let a: Args =
+    let a: CancelArgs =
         serde_json::from_value(args).map_err(|e| ToolError::invalid_args("blocks_cancel", e))?;
     if let Some(job_id) = a.job_id {
         let Some(socket) = socket else {
@@ -1035,9 +1086,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "blocks_solve",
     "blocks_cancel",
     "blocks_probe",
+    "blocks_list_fields",
     "blocks_compare",
     "blocks_drop_study",
     "blocks_export_study_bundle",
+    "blocks_export_results",
 ];
 
 /// Summarise the units of a capabilities document as text for tool descriptions: one clause per
@@ -1143,10 +1196,6 @@ pub fn resolve_material_arg(val: &Value) -> Result<Material> {
     }
     serde_json::from_value(val.clone())
         .map_err(|e| BlocksError::InvalidParameter(format!("invalid material object: {e}")))
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn to_val<T: serde::Serialize>(v: T) -> ToolResult {
@@ -1368,11 +1417,10 @@ pub fn material_schema() -> Value {
 /// JSON Schema declarations for every Blocks MCP tool (same order as [`TOOL_NAMES`]).
 pub fn tool_definitions() -> Vec<Value> {
     let units = engine_units();
-    vec![
+    let mut defs = vec![
         json!({
             "name": "blocks_capabilities",
-            "description": "List what this Blocks build can solve: for each physics the accepted feature types with their value keys, SI units and whether a key is required, how a feature is targeted (region, domain face or none), solver options, geometry sources and whether they carry named regions, and what the Sprint verify route accepts. Call this before configuring a study instead of guessing keys or units.",
-            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+            "description": "List what this Blocks build can solve: for each physics the accepted feature types with their value keys, SI units and whether a key is required, how a feature is targeted (region, domain face or none), solver options, geometry sources and whether they carry named regions, and what the Sprint verify route accepts. Call this before configuring a study instead of guessing keys or units."
         }),
         json!({
             "name": "blocks_load_geometry",
@@ -1409,89 +1457,56 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "blocks_solve",
-            "description": "Run (or warm-start re-solve) a configured Blocks study. Returns scalar estimates whose names carry their SI unit (_m, _pa, _k, _w, _n, _kg, _hz, _m_s, _ms), top-K hotspots (value_si in the unit named by quantity, position_m in metres) and a confidence report; confidence.escalation.recommended means a full-fidelity solve is advised. The call blocks until the solve finishes. While it runs the server sends notifications/progress (elapsed seconds; the engine reports no percentage) if the request carried _meta.progressToken, and the solve can be stopped with notifications/cancelled or the blocks_cancel tool.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["study_id"],
-                "additionalProperties": false,
-                "properties": {
-                    "study_id": { "type": "string" },
-                    "voxel_size_m": { "type": "number", "exclusiveMinimum": 0, "description": "Voxel size in metres for this run" },
-                    "modal_modes": { "type": "integer", "minimum": 0, "description": "Number of natural frequencies [Hz] to compute after a structural solve; 0 = none" },
-                    "fluid_max_steps": { "type": "integer", "minimum": 1 },
-                    "fluid_sequenced": { "type": "boolean" },
-                    "enable_sbm": { "type": "boolean", "description": "V2 Shifted Boundary Method (2nd-order curved Dirichlet shift)" },
-                    "enable_agfem": { "type": "boolean", "description": "V2 Cell Aggregation exact cut-cell elasticity" },
-                    "refine_hotspots": { "type": "integer", "minimum": 0, "description": "V2 2-level h->h/2 local patch refinement on top-N hotspots" }
-                }
-            }
+            "description": "Run (or warm-start re-solve) a configured Blocks study. Returns scalar estimates whose names carry their SI unit (_m, _pa, _k, _w, _n, _kg, _hz, _m_s, _ms), top-K hotspots (value_si in the unit named by quantity, position_m in metres) and a confidence report; confidence.escalation.recommended means a full-fidelity solve is advised. The call blocks until the solve finishes. While it runs the server sends notifications/progress if the request carried _meta.progressToken: 'progress' is the elapsed seconds and there is no 'total'; the message names the phase and gives iteration, residual and completed fraction only when the solver reported them (nothing is estimated), and _meta.blocks_progress carries the same values as numbers or null. The solve can be stopped with notifications/cancelled or the blocks_cancel tool."
         }),
         json!({
             "name": "blocks_cancel",
-            "description": "Stop the solve this server is running. With no arguments it cancels the blocks_solve in progress (which then returns a 'cancelled' error) and reports whether anything was running. When the server is connected to blocksd, job_id cancels that daemon job instead (for example a Sprint verify's client_job_id).",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "job_id": { "type": "string", "description": "A blocksd job id; only valid when the server was started with --socket" }
-                }
-            }
+            "description": "Stop the solve this server is running. With no arguments it cancels the blocks_solve in progress (which then returns a 'cancelled' error) and reports whether anything was running. When the server is connected to blocksd, job_id cancels that daemon job instead (for example a Sprint verify's client_job_id)."
         }),
         json!({
             "name": "blocks_probe",
-            "description": "Probe solved fields at world-space points [m], named regions, or top-K hotspots. Results are SI and say so in their names: displacement_m [m], von_mises_pa [Pa], safety_factor [1], temperature_k [K], velocity_m_s [m/s], pressure_pa [Pa].",
-            "inputSchema": {
-                "type": "object",
-                "required": ["study_id"],
-                "additionalProperties": false,
-                "properties": {
-                    "study_id": { "type": "string" },
-                    "points_m": { "type": "array", "items": vec3_schema("World-space point in metres") },
-                    "regions": { "type": "array", "items": { "type": "string" } },
-                    "top_k_hotspots": { "type": "integer", "minimum": 0 }
-                }
-            }
+            "description": "Probe solved fields at world-space points [m], named regions, or top-K hotspots. Each point returns 'fields': one row {name, unit, kind, value} for every result field that has a value there (a field with no value at the point has no row; nothing is zero-filled). The same quantities also appear as named members that carry their SI unit: displacement_m [m], von_mises_pa [Pa], safety_factor [1], temperature_k [K], velocity_m_s [m/s], pressure_pa [Pa]."
         }),
         json!({
             "name": "blocks_compare",
-            "description": "Compare two solved design iterations of the same physics (mass, displacement, peak stress, safety factor, temperature, heat flow, pressure drop, drag). Each delta carries its unit, both values, the absolute difference and the percentage change.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["study_a", "study_b"],
-                "additionalProperties": false,
-                "properties": {
-                    "study_a": { "type": "string" },
-                    "study_b": { "type": "string" }
-                }
-            }
+            "description": "Compare two solved design iterations of the same physics (mass, displacement, peak stress, safety factor, temperature, heat flow, pressure drop, drag). Each delta carries its unit, both values, the absolute difference and the percentage change."
         }),
         json!({
             "name": "blocks_drop_study",
-            "description": "Remove a study and free the memory its solved fields hold. The study id is invalid afterwards. Use it when iterating over many variants so old results do not crowd the memory budget.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["study_id"],
-                "additionalProperties": false,
-                "properties": { "study_id": { "type": "string" } }
-            }
+            "description": "Remove a study and free the memory its solved fields hold. The study id is invalid afterwards. Use it when iterating over many variants so old results do not crowd the memory budget."
         }),
         json!({
             "name": "blocks_export_study_bundle",
-            "description": "Write a study bundle for a solved study: a folder for inspection holding bundle.json (what each file is), blocks_estimate.json (study, estimates, confidence report, hotspots, suggested refinement regions; SI units), the fields as blocks_fields.vti (ParaView) and blocks_fields.csv (one row per non-empty voxel, units in the first line), and the geometry: a copy of the source file, or a voxel-surface STL proxy labelled kind 'voxel_proxy' when the model has no source file. No solver imports this folder; for a full-fidelity solve export the study to Puzzle from Sprint. out_dir must be inside the server's workspace root and must be empty or absent unless overwrite is true.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["study_id", "out_dir"],
-                "additionalProperties": false,
-                "properties": {
-                    "study_id": { "type": "string" },
-                    "out_dir": { "type": "string", "description": "Destination directory inside the workspace root; '..' is not allowed" },
-                    "design_name": { "type": "string" },
-                    "write_vti": { "type": "boolean", "default": true, "description": "Write the field files (blocks_fields.vti and blocks_fields.csv)" },
-                    "overwrite": { "type": "boolean", "default": false, "description": "Allow writing into an existing non-empty directory; only the bundle's own files are replaced" }
-                }
-            }
+            "description": "Write a study bundle for a solved study: a folder for inspection holding bundle.json (what each file is), blocks_estimate.json (study, estimates, confidence report, hotspots, suggested refinement regions; SI units), the fields as blocks_fields.vti (ParaView) and blocks_fields.csv (one row per non-empty voxel, units in the first line), and the geometry: a copy of the source file, or a voxel-surface STL proxy labelled kind 'voxel_proxy' when the model has no source file. No solver imports this folder; for a full-fidelity solve export the study to Puzzle from Sprint. out_dir must be inside the server's workspace root and must be empty or absent unless overwrite is true."
         }),
-    ]
+        json!({
+            "name": "blocks_list_fields",
+            "description": "List the result fields a solved study has: name, SI unit, kind (scalar or vector), label, components per voxel and the minimum and maximum over the voxels that have a value (of the magnitude, for a vector), with the dense grid they are sampled on (dims, origin [m], voxel size [m]). Only fields that exist for this study are listed; for example there is no safety factor when the material has no yield strength. blocks_capabilities lists the fields each physics can have."
+        }),
+        json!({
+            "name": "blocks_export_results",
+            "description": "Write every result field of a solved study to out_dir/results.vti (VTK XML ImageData for ParaView: one array per field, vectors as 3-component arrays, each array carrying its SI unit) and out_dir/results.json (field names, units, kinds and value ranges). Returns that index with the absolute paths. out_dir must be inside the server's workspace root; existing results files are only replaced when overwrite is true. This is a results export for inspection and post-processing, not a hand-off to another solver."
+        }),
+    ];
+    // Typed schemas, generated from the argument and result types in `crate::tools` (the two
+    // tools above that keep a hand-written `inputSchema` take engine-owned types).
+    for def in &mut defs {
+        let name = def["name"].as_str().unwrap_or_default().to_string();
+        if let Some(schema) = input_schema(&name) {
+            def["inputSchema"] = schema;
+        }
+        if let Some(schema) = output_schema(&name) {
+            def["outputSchema"] = schema;
+        }
+    }
+    // Advertise in the order of `TOOL_NAMES`.
+    defs.sort_by_key(|d| {
+        TOOL_NAMES
+            .iter()
+            .position(|n| d["name"] == *n)
+            .unwrap_or(usize::MAX)
+    });
+    defs
 }
 
 #[cfg(test)]
@@ -2600,5 +2615,341 @@ mod tests {
             out.messages().iter().all(|m| m["id"] != "solve-1"),
             "a request cancelled by notification must get no response"
         );
+    }
+
+    fn conforms(schema: &Value, value: &Value) -> std::result::Result<(), String> {
+        blocks_puzzle::schema::check_instance(schema, schema, value, "")
+    }
+
+    #[test]
+    fn every_tool_declares_typed_schemas_and_real_results_conform_to_them() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), TOOL_NAMES.len());
+        let def = |name: &str| -> &Value { defs.iter().find(|d| d["name"] == name).unwrap() };
+        for (d, name) in defs.iter().zip(TOOL_NAMES) {
+            assert_eq!(d["name"], *name, "tools are advertised in TOOL_NAMES order");
+            for key in ["inputSchema", "outputSchema"] {
+                assert_eq!(
+                    d[key]["type"], "object",
+                    "{name}.{key} is not an object schema"
+                );
+                // A tool without arguments has a closed, empty object schema.
+                assert!(
+                    d[key]["properties"].is_object() || d[key]["additionalProperties"] == false,
+                    "{name}.{key} has no properties"
+                );
+            }
+            // No property anywhere in the output schema is left without a description of its
+            // shape at the top level.
+            for (k, v) in d["outputSchema"]["properties"].as_object().unwrap() {
+                assert!(
+                    v.get("type").is_some() || v.get("$ref").is_some() || v.get("anyOf").is_some(),
+                    "{name}.outputSchema.{k} is untyped: {v}"
+                );
+            }
+        }
+        // Generated input schemas are closed and carry exactly the argument struct's members.
+        let solve = &def("blocks_solve")["inputSchema"];
+        assert_eq!(solve["additionalProperties"], false);
+        assert_eq!(solve["required"], json!(["study_id"]));
+        let mut keys: Vec<&String> = solve["properties"].as_object().unwrap().keys().collect();
+        keys.sort();
+        let options = serde_json::to_value(SolveOptions::default()).unwrap();
+        let mut expected: Vec<String> = options.as_object().unwrap().keys().cloned().collect();
+        expected.push("study_id".into());
+        expected.sort();
+        assert_eq!(
+            keys.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+            expected,
+            "blocks_solve arguments must be study_id plus every SolveOptions member"
+        );
+        assert_eq!(
+            def("blocks_export_results")["inputSchema"]["required"],
+            json!(["study_id", "out_dir"])
+        );
+        // The tools that return a daemon wire type declare the published schema itself.
+        let published = |file: &str| -> Value {
+            let mut s = blocksd::schema::published_schemas()
+                .into_iter()
+                .find(|(f, _)| *f == file)
+                .unwrap()
+                .1;
+            for k in ["$schema", "$id", "title", "x-blocks-api-version"] {
+                s.as_object_mut().unwrap().remove(k);
+            }
+            s
+        };
+        assert_eq!(
+            def("blocks_list_fields")["outputSchema"],
+            published("study-fields.schema.json")
+        );
+        assert_eq!(
+            def("blocks_export_results")["outputSchema"],
+            published("exported-results.schema.json")
+        );
+
+        // Real results of every tool conform to the schema the tool declares.
+        let ws = unique_dir("schemas");
+        let mut mcp = McpServer::local(256 * 1024 * 1024)
+            .with_workspace_roots(WorkspaceRoots::new([&ws]).unwrap());
+        let check = |name: &str, out: &Value| {
+            conforms(&def(name)["outputSchema"], out).unwrap_or_else(|e| {
+                panic!("{name} result does not match its outputSchema: {e}\n{out}")
+            });
+        };
+        check(
+            "blocks_capabilities",
+            &mcp.call_tool("blocks_capabilities", json!({})).unwrap(),
+        );
+        let model = mcp
+            .call_tool("blocks_load_geometry", box_args("beam"))
+            .unwrap();
+        check("blocks_load_geometry", &model);
+        let features: Value = serde_json::from_str(BEAM_FEATURES).unwrap();
+        let mut study_ids = Vec::new();
+        for load in [1.0, 2.0] {
+            let mut f = features.clone();
+            f[1]["values"]["y"] = json!(-500.0 * load);
+            let study = mcp
+                .call_tool(
+                    "blocks_configure_study",
+                    json!({
+                        "model_id": model["model_id"], "name": "s", "physics": "solid_mechanics",
+                        "solid_material": "structural_steel", "features": f,
+                        "settings": { "voxel_size_m": 0.0025 }
+                    }),
+                )
+                .unwrap();
+            check("blocks_configure_study", &study);
+            let id = study["study_id"].as_str().unwrap().to_string();
+            let solved = mcp
+                .call_tool("blocks_solve", json!({ "study_id": id }))
+                .unwrap();
+            check("blocks_solve", &solved);
+            study_ids.push(id);
+        }
+        let probe = mcp
+            .call_tool(
+                "blocks_probe",
+                json!({ "study_id": study_ids[0], "points_m": [[0.05, 0.005, 0.005]], "top_k_hotspots": 2 }),
+            )
+            .unwrap();
+        check("blocks_probe", &probe);
+        let rows = probe["points"][0]["fields"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "von_mises_pa" && r["unit"] == "Pa")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "displacement" && r["kind"] == "vector")
+        );
+        let listed = mcp
+            .call_tool("blocks_list_fields", json!({ "study_id": study_ids[0] }))
+            .unwrap();
+        check("blocks_list_fields", &listed);
+        check(
+            "blocks_compare",
+            &mcp.call_tool(
+                "blocks_compare",
+                json!({ "study_a": study_ids[0], "study_b": study_ids[1] }),
+            )
+            .unwrap(),
+        );
+        check(
+            "blocks_export_study_bundle",
+            &mcp.call_tool(
+                "blocks_export_study_bundle",
+                json!({ "study_id": study_ids[0], "out_dir": ws.join("bundle") }),
+            )
+            .unwrap(),
+        );
+        let exported = mcp
+            .call_tool(
+                "blocks_export_results",
+                json!({ "study_id": study_ids[0], "out_dir": ws.join("results") }),
+            )
+            .unwrap();
+        check("blocks_export_results", &exported);
+        check(
+            "blocks_cancel",
+            &mcp.call_tool("blocks_cancel", json!({})).unwrap(),
+        );
+        check(
+            "blocks_drop_study",
+            &mcp.call_tool("blocks_drop_study", json!({ "study_id": study_ids[1] }))
+                .unwrap(),
+        );
+
+        // The exported file reads back with the fields the listing named, units included.
+        let vti =
+            blocksd::fields::read_results_vti(&ws.join("results").join("results.vti")).unwrap();
+        let listed_fields = listed["fields"].as_array().unwrap();
+        assert_eq!(vti.arrays.len(), listed_fields.len());
+        for (a, f) in vti.arrays.iter().zip(listed_fields) {
+            assert_eq!(a.name, f["name"].as_str().unwrap());
+            assert_eq!(a.unit, f["unit"].as_str().unwrap());
+        }
+        // The export is confined to the workspace and does not replace files silently.
+        let outside = mcp
+            .call_tool(
+                "blocks_export_results",
+                json!({ "study_id": study_ids[0], "out_dir": ws.join("../escape") }),
+            )
+            .unwrap_err();
+        assert_eq!(outside.error_code, "path_not_allowed");
+        let again = mcp
+            .call_tool(
+                "blocks_export_results",
+                json!({ "study_id": study_ids[0], "out_dir": ws.join("results") }),
+            )
+            .unwrap_err();
+        assert_eq!(again.error_code, "invalid_parameter");
+        // A schema violation is detected by the checker used above (it is not vacuous).
+        let mut broken = listed.clone();
+        broken["fields"][0]["kind"] = json!("tensor");
+        assert!(conforms(&def("blocks_list_fields")["outputSchema"], &broken).is_err());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    fn start_daemon(
+        sock: &Path,
+    ) -> (
+        std::sync::Arc<blocksd::DaemonState>,
+        blocksd::IpcServerHandle,
+    ) {
+        blocksd::log::set_enabled(false);
+        let st = blocksd::DaemonState::new(
+            || Session::new_cpu_only(512 * 1024 * 1024),
+            blocksd::StateConfig::default(),
+        )
+        .unwrap();
+        let srv = blocksd::IpcServerHandle::spawn(
+            sock,
+            std::sync::Arc::clone(&st),
+            blocksd::IpcConfig::default(),
+        )
+        .unwrap();
+        (st, srv)
+    }
+
+    #[test]
+    fn remote_progress_passes_on_what_the_daemon_job_reported_and_nothing_more() {
+        let sock = std::env::temp_dir().join(format!("bmp_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let (st, srv) = start_daemon(&sock);
+        let mut mcp = McpServer::remote_socket(&sock)
+            .unwrap()
+            .with_progress_interval(Duration::ZERO);
+        let study = configured_study(&mut mcp, json!({ "voxel_size_m": 0.001 }));
+        let line = json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "blocks_solve", "arguments": { "study_id": study },
+                        "_meta": { "progressToken": 77 } }
+        })
+        .to_string();
+        let mut notes: Vec<Value> = Vec::new();
+        let resp = mcp
+            .handle_json_line_with(&line, &mut |v| notes.push(v))
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let with_progress: Vec<&Value> = notes
+            .iter()
+            .filter(|n| n["params"]["_meta"]["blocks_progress"].is_object())
+            .collect();
+        assert!(
+            !with_progress.is_empty(),
+            "no notification carried the daemon's progress: {notes:?}"
+        );
+        for n in &notes {
+            assert_eq!(n["params"]["progressToken"], 77);
+            assert!(n["params"].get("total").is_none(), "no total is invented");
+        }
+        for n in with_progress {
+            let p = &n["params"]["_meta"]["blocks_progress"];
+            let phase = p["phase"].as_str().unwrap();
+            let message = n["params"]["message"].as_str().unwrap();
+            assert!(message.contains(&format!("phase {phase}")), "{message}");
+            for key in ["iteration", "max_iterations", "residual", "fraction"] {
+                assert!(p.as_object().unwrap().contains_key(key), "{key} missing");
+                // A value the solver did not report is null and is not put into words.
+                if p[key].is_null() {
+                    let word = match key {
+                        "fraction" => "% done",
+                        "residual" => "residual",
+                        _ => "iteration",
+                    };
+                    if key != "max_iterations" {
+                        assert!(!message.contains(word), "{key} is null but: {message}");
+                    }
+                } else {
+                    assert!(p[key].is_number());
+                }
+            }
+        }
+        drop(srv);
+        st.shutdown();
+    }
+
+    #[test]
+    fn progress_words_use_only_reported_numbers() {
+        assert_eq!(
+            describe_progress(&json!({ "phase": "solving", "iteration": null,
+                "max_iterations": null, "residual": null, "fraction": null })),
+            "phase solving"
+        );
+        assert_eq!(
+            describe_progress(
+                &json!({ "phase": "pcg", "iteration": 12, "max_iterations": 40,
+                "residual": 3.1e-4, "fraction": 0.3 })
+            ),
+            "phase pcg, iteration 12 of at most 40, residual 3.100e-4, 30% done"
+        );
+    }
+
+    #[test]
+    fn a_daemon_restart_during_a_solve_is_reported_as_such() {
+        let sock = std::env::temp_dir().join(format!("bmr_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let (st1, srv1) = start_daemon(&sock);
+        let mut mcp = McpServer::remote_socket(&sock).unwrap();
+        let study = long_study(&mut mcp);
+
+        // Restart the daemon once the solve job is running.
+        let sock2 = sock.clone();
+        let st_watch = std::sync::Arc::clone(&st1);
+        let restarter = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while st_watch.jobs().load().1 == 0 {
+                assert!(Instant::now() < deadline, "the solve job never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(st_watch);
+            drop(srv1);
+            st1.shutdown();
+            drop(st1);
+            start_daemon(&sock2)
+        });
+        let err = mcp
+            .call_tool("blocks_solve", json!({ "study_id": study }))
+            .unwrap_err();
+        let (st2, srv2) = restarter.join().unwrap();
+        assert_eq!(err.error_code, "daemon_restarted", "{err}");
+        assert!(err.message.contains("solve was lost"), "{err}");
+        assert!(err.message.contains("load the geometry"), "{err}");
+
+        // The session is still usable: old ids are refused clearly, new work succeeds.
+        let stale = mcp
+            .call_tool("blocks_solve", json!({ "study_id": study }))
+            .unwrap_err();
+        assert_eq!(stale.error_code, "not_found", "{stale}");
+        assert!(stale.message.contains("restarted"), "{stale}");
+        let fresh = solved_study(&mut mcp);
+        let listed = mcp
+            .call_tool("blocks_list_fields", json!({ "study_id": fresh }))
+            .unwrap();
+        assert!(!listed["fields"].as_array().unwrap().is_empty());
+        drop(srv2);
+        st2.shutdown();
     }
 }
