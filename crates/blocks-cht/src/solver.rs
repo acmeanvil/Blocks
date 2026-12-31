@@ -569,7 +569,11 @@ mod tests {
         } else {
             eprintln!(
                 "M4 wall-clock gate not asserted ({}): {:.1} ms",
-                if on_ci { "hosted CI runner" } else { "no GPU backend, CPU path" },
+                if on_ci {
+                    "hosted CI runner"
+                } else {
+                    "no GPU backend, CPU path"
+                },
                 res.total_time_ms
             );
         }
