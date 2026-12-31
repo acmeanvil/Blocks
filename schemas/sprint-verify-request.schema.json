@@ -298,6 +298,13 @@
         "null"
       ]
     },
+    "refine_hotspots": {
+      "default": 0,
+      "description": "Re-solve this many of the highest stress hotspots on a local patch at half the voxel size\n(default 0 = off).",
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
     "voxel_size_m": {
       "default": null,
       "description": "Voxel size in metres; omitted = chosen from the default voxel budget.",

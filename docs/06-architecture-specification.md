@@ -401,10 +401,19 @@ The live endpoint is authoritative; this table is a dated copy.
 ### 9.3 JSON-RPC methods
 
 Available on the Unix socket (newline-delimited) and on `POST /v1/rpc`:
-`health`, `capabilities`, `metrics`, `load_geometry`, `update_geometry`, `configure_study`,
-`solve`, `probe`, `list_fields`, `compare`, `drop_study`, `drop_model`, `export_study_bundle`,
+`health`, `capabilities`, `metrics`, `load_geometry`, `plan_voxel_size`, `update_geometry`,
+`configure_study`, `solve`, `probe`, `list_fields`, `compare`, `drop_study`, `drop_model`, `export_study_bundle`,
 `export_results`, `sprint_verify`, `job_submit`, `job_status`, `job_result`, `job_list`,
 `job_cancel` (alias `cancel`).
+
+`plan_voxel_size` chooses a voxel size for a surface mesh before a structural or thermal solve,
+or assesses the one given in `voxel_size_m`. It stores nothing. It measures the thickness behind
+every named region, aims for 8 voxels through the thinnest one (up to 16 while the solve stays
+under 100 000 voxels) and 2 per inside radius passed in `concave_radii` (up to 400 000 voxels),
+and stops at the memory budget and at `max_grid_voxels`. `limited_by` says which of these set the
+size. `verdict` is `resolved` (8 or more voxels), `marginal` (4 to 8) or `unresolved` (under 4);
+`thin_regions` names the regions that fall short, for which a full-fidelity solver is the right
+tool. The reasons for these numbers are in `crates/blocks-engine/src/plan.rs`.
 
 `export_puzzle` no longer exists (`method_not_found`). `publish_field_shm` answers `removed`:
 the shared-memory field transport was deleted, and fields are served over HTTP.
@@ -572,6 +581,10 @@ an unstructured (VTU) export is not implemented.
 
 `POST /v1/sprint/verify` takes a tagged triangle mesh and a manifest, and runs one linear-static,
 single-material structural study.
+
+`refine_hotspots` (default 0) re-solves that many of the highest stress hotspots on a local patch
+at half the voxel size. The reported peak and safety factor then come from the patches; the stress
+field stays at the global voxel size.
 
 - **Manifest `schema_version` must be `"0.2"`.** Unknown keys anywhere are refused.
 - **`units` is mandatory** (`length`, `force`, `stress`). `units.length` must agree with the mesh's

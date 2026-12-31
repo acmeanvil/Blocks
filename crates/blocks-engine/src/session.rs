@@ -504,6 +504,15 @@ impl Session {
         Ok(summary)
     }
 
+    /// Choose a voxel size for a part, or assess a given one, before solving it. Nothing is stored.
+    pub fn plan_voxel_size(
+        &self,
+        req: &crate::plan::VoxelPlanRequest,
+    ) -> Result<crate::plan::VoxelPlan> {
+        let (source, ..) = build_geometry_source(&req.source)?;
+        crate::plan::plan_voxel_size(source.as_ref(), req, self.memory_budget_bytes)
+    }
+
     /// Update an existing model's geometry in place (preserving model ID and warm-start caches on
     /// studies that reference it).
     pub fn update_geometry(
@@ -717,26 +726,9 @@ impl Session {
         // Memory guard, stage 2: exact slot and active-voxel counts.
         let slots = grid.total_voxel_slots();
         let solid_voxels = grid.stats.interior_solid_voxels + grid.stats.cut_boundary_voxels;
-        let companion = |b: usize| b.saturating_mul(COMPANION_SOLVE_NUM) / COMPANION_SOLVE_DEN;
         let working_bytes = match spec.physics {
-            Physics::SolidMechanics => {
-                companion(solid_voxels.saturating_mul(SOLID_BYTES_PER_ACTIVE_VOXEL))
-                    // Voxel von Mises field and the node-to-voxel map(s).
-                    .saturating_add(slots.saturating_mul(size_of::<f32>() + 2 * 40))
-                    // Modal subspace (requested modes plus guard vectors): shapes in f32, and
-                    // the vectors, their K-products and the Ritz K-products in f64, 3 dofs
-                    // per node; the 2h modal comparison adds one eighth.
-                    .saturating_add(if opts.modal_modes > 0 {
-                        companion(
-                            (opts.modal_modes + 4)
-                                .saturating_mul(solid_voxels)
-                                .saturating_mul(3 * (4 + 4 + 8 + 8 + 8)),
-                        )
-                    } else {
-                        0
-                    })
-            }
-            Physics::HeatTransfer => companion(slots.saturating_mul(THERMAL_BYTES_PER_SLOT)),
+            Physics::SolidMechanics => solid_bytes(slots, solid_voxels, opts.modal_modes),
+            Physics::HeatTransfer => thermal_bytes(slots),
             // The 2h pressure-drop comparison solve (and grid sequencing) adds one eighth.
             Physics::FluidFlow => companion(slots.saturating_mul(LBM_BYTES_PER_SLOT)),
             Physics::ConjugateHeatTransfer => {
@@ -1411,7 +1403,38 @@ fn missing_material(physics: Physics, which: &str) -> BlocksError {
 
 /// Number of voxel slots of the brick-rounded box of `size` at spacing `h` (as f64 so absurd
 /// requests cannot overflow).
-fn bounding_slots(size: [f32; 3], h: f32, pad_voxels: f64) -> f64 {
+/// Bytes a grid slot takes whatever is solved on it.
+pub(crate) const SOLID_SLOT_BYTES: usize = GRID_BYTES_PER_SLOT;
+
+fn companion(bytes: usize) -> usize {
+    bytes.saturating_mul(COMPANION_SOLVE_NUM) / COMPANION_SOLVE_DEN
+}
+
+/// Working memory of a structural solve, on top of the grid.
+pub(crate) fn solid_bytes(slots: usize, solid_voxels: usize, modal_modes: usize) -> usize {
+    companion(solid_voxels.saturating_mul(SOLID_BYTES_PER_ACTIVE_VOXEL))
+        // Voxel von Mises field and the node-to-voxel map(s).
+        .saturating_add(slots.saturating_mul(size_of::<f32>() + 2 * 40))
+        // Modal subspace (requested modes plus guard vectors): shapes in f32, and the vectors,
+        // their K-products and the Ritz K-products in f64, 3 dofs per node; the 2h modal
+        // comparison adds one eighth.
+        .saturating_add(if modal_modes > 0 {
+            companion(
+                (modal_modes + 4)
+                    .saturating_mul(solid_voxels)
+                    .saturating_mul(3 * (4 + 4 + 8 + 8 + 8)),
+            )
+        } else {
+            0
+        })
+}
+
+/// Working memory of a thermal solve, on top of the grid.
+pub(crate) fn thermal_bytes(slots: usize) -> usize {
+    companion(slots.saturating_mul(THERMAL_BYTES_PER_SLOT))
+}
+
+pub(crate) fn bounding_slots(size: [f32; 3], h: f32, pad_voxels: f64) -> f64 {
     let mut slots = 1.0f64;
     for s in size {
         let voxels = (s.max(0.0) as f64 / h as f64) + 2.0 * pad_voxels;

@@ -57,17 +57,19 @@ pub struct GridStats {
     pub interior_fluid_voxels: usize,
     pub bricks_culled_by_interval: usize,
     pub bricks_fast_filled_interior: usize,
-    /// 5th-percentile wall thickness in voxels, sampled at build time by
+    /// Thickness of the thinnest region in voxels (see [`WallThicknessEstimate`]), from
     /// [`BrickGrid::estimate_wall_thickness`] (`None` when the grid has no cut-boundary voxels).
     pub min_wall_voxels: Option<f32>,
     /// Region ids (`0` = untagged) owning at least one sampled wall thinner than two voxels.
     pub thin_wall_region_ids: Vec<u16>,
 }
 
-/// Result of the ray-marched wall-thickness survey.
+/// Result of the wall-thickness survey: exact and per region on a surface mesh, ray-marched
+/// through the SDF otherwise.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallThicknessEstimate {
-    /// 5th-percentile thickness in voxels (capped at the 8-voxel march length).
+    /// Thickness behind the thinnest region of a mesh; for an SDF, the 5th percentile over the
+    /// whole surface, capped at the 8-voxel march length.
     pub p5_voxels: f32,
     /// Region ids (`0` = untagged) of the samples thinner than two voxels, sorted and unique.
     pub thin_region_ids: Vec<u16>,
@@ -430,6 +432,23 @@ impl BrickGrid {
         source: &dyn GeometrySource,
     ) -> Option<WallThicknessEstimate> {
         let h = self.voxel_size;
+        // A surface mesh is measured exactly and region by region, so a small thin rib counts.
+        if let Some(thinnest) = source.section_survey().map(|s| s.regions)
+            && let Some(first) = thinnest.first()
+        {
+            let limit = (MIN_RESOLVED_WALL_VOXELS
+                - blocks_core::confidence::WALL_VOXELS_MEASUREMENT_SLACK)
+                as f64
+                * h as f64;
+            return Some(WallThicknessEstimate {
+                p5_voxels: (first.thickness_m / h as f64) as f32,
+                thin_region_ids: thinnest
+                    .iter()
+                    .take_while(|r| r.thickness_m < limit)
+                    .map(|r| r.region_id)
+                    .collect(),
+            });
+        }
         let mut cut_samples: Vec<([f32; 3], [f32; 3], u16)> = Vec::new();
         for b in 0..self.num_bricks() {
             let base = b * BRICK_VOL;

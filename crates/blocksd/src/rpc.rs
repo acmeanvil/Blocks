@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use blocks_core::{Aabb, BlocksError, SolverSettings, StudySpec};
 use blocks_engine::{
     FieldBuffer, GeometrySourceSpec, LoadGeometryRequest, ProbeQuery, Session, SolveOptions,
-    SolveProgress, SolveSummary,
+    SolveProgress, SolveSummary, VoxelPlanRequest,
 };
 use blocks_puzzle::sprint::{
     InterpretedBc, SPRINT_MANIFEST_SCHEMA_VERSION, SprintFaceAnchor, SprintMaterialUsed,
@@ -130,6 +130,10 @@ pub struct SprintVerifyRequest {
     /// Voxel size in metres; omitted = chosen from the default voxel budget.
     #[serde(default)]
     pub voxel_size_m: Option<f32>,
+    /// Re-solve this many of the highest stress hotspots on a local patch at half the voxel size
+    /// (default 0 = off).
+    #[serde(default)]
+    pub refine_hotspots: usize,
     /// 1-64 characters of `[A-Za-z0-9_-]`. The solve is registered under this id for as long
     /// as the call is open, so `POST /v1/jobs/{client_job_id}/cancel` on another connection
     /// cancels it. An id that is already in use is refused with 409 `job_id_conflict`.
@@ -688,6 +692,13 @@ impl DaemonState {
                 contain_geometry_source(&self.roots, &mut req.source)?;
                 Ok(Box::new(move |sess, _| to_json(sess.load_geometry(req)?)))
             }
+            "plan_voxel_size" => {
+                let mut req: VoxelPlanRequest = parse_params(params)?;
+                contain_geometry_source(&self.roots, &mut req.source)?;
+                Ok(Box::new(move |sess, _| {
+                    to_json(sess.plan_voxel_size(&req)?)
+                }))
+            }
             "update_geometry" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -887,6 +898,10 @@ impl DaemonState {
                 validate_sprint_request(&p.manifest, &p.mesh)?;
                 let anchors = p.manifest.anchors;
                 let client_job_id = p.client_job_id;
+                let options = SolveOptions {
+                    refine_hotspots: p.refine_hotspots,
+                    ..SolveOptions::default()
+                };
                 let name = p.name;
                 let mesh = p.mesh;
                 Ok(Box::new(move |sess, cancel| {
@@ -902,7 +917,7 @@ impl DaemonState {
                     let report = engine_progress_sink();
                     let summary = sess.solve_with_progress(
                         &study.study_id,
-                        SolveOptions::default(),
+                        options,
                         Some(cancel),
                         Some(&report),
                     )?;

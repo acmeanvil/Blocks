@@ -9,6 +9,7 @@ use std::path::Path;
 
 use blocks_core::math::{cross3, dot3, len3, normalize3, sub3};
 use blocks_core::{Aabb, BlocksError, DOMAIN_FACE_NAMES, FeatureRegion, PhysicsFlag, Result};
+use rayon::prelude::*;
 
 /// Largest mesh file (STL or 3MF archive) that is read [bytes].
 pub const MAX_MESH_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -31,7 +32,7 @@ const SELECTOR_TOLERANCE_VOXELS: f32 = 0.75;
 /// value as `FEATURE_TAG_MIN_ALIGNMENT`).
 const SELECTOR_MIN_ALIGNMENT: f32 = crate::fidget_source::FEATURE_TAG_MIN_ALIGNMENT;
 
-use crate::{GeometrySource, IntervalClass, fnv1a_hash};
+use crate::{GeometrySource, IntervalClass, RegionSection, SectionSurvey, fnv1a_hash};
 
 #[derive(Clone, Copy, Debug)]
 struct Tri {
@@ -836,6 +837,91 @@ impl MeshSource {
         (best_d2.sqrt(), best_pt, best_idx)
     }
 
+    /// Distance from `origin` along the unit vector `dir` to the first triangle that the ray
+    /// leaves the solid through, ignoring triangle `skip`.
+    fn exit_distance(&self, origin: [f64; 3], dir: [f64; 3], skip: usize) -> Option<f64> {
+        let mut best = f64::INFINITY;
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if !ray_hits_box(origin, dir, &node.bounds, best) {
+                continue;
+            }
+            if node.count == 0 {
+                stack[sp] = node.first;
+                stack[sp + 1] = node.first + 1;
+                sp += 2;
+                continue;
+            }
+            let start = node.first as usize;
+            for (idx, tri) in self
+                .tris
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(node.count as usize)
+            {
+                if idx != skip
+                    && let Some(t) = ray_exit_through(origin, dir, tri)
+                    && t < best
+                {
+                    best = t;
+                }
+            }
+        }
+        best.is_finite().then_some(best)
+    }
+
+    /// Equal-area samples over one region's triangles, each measured straight through the solid.
+    fn region_section(&self, region_id: u16, tri_ids: &[usize], samples: usize) -> RegionSection {
+        let tri_area = |i: usize| {
+            let t = &self.tris[i];
+            0.5 * len3(cross3(sub3(t.b, t.a), sub3(t.c, t.a))) as f64
+        };
+        let area: f64 = tri_ids.iter().map(|&i| tri_area(i)).sum();
+        let step = area / samples as f64;
+        let mut depths = Vec::with_capacity(samples);
+        let (mut k, mut reached) = (0usize, 0.0f64);
+        for &i in tri_ids {
+            reached += tri_area(i);
+            while k < samples && (k as f64 + 0.5) * step <= reached {
+                // Low-discrepancy point in the triangle (R2 sequence folded onto it).
+                let (mut u, mut v) = (
+                    (0.5 + k as f64 * 0.754_877_666_246_692_7).fract(),
+                    (0.5 + k as f64 * 0.569_840_290_998_053_2).fract(),
+                );
+                if u + v > 1.0 {
+                    (u, v) = (1.0 - u, 1.0 - v);
+                }
+                k += 1;
+                let t = &self.tris[i];
+                let at = |c: usize| {
+                    t.a[c] as f64
+                        + u * (t.b[c] as f64 - t.a[c] as f64)
+                        + v * (t.c[c] as f64 - t.a[c] as f64)
+                };
+                let inward = [
+                    -(t.normal[0] as f64),
+                    -(t.normal[1] as f64),
+                    -(t.normal[2] as f64),
+                ];
+                depths.extend(self.exit_distance([at(0), at(1), at(2)], inward, i));
+            }
+        }
+        depths.sort_by(f64::total_cmp);
+        RegionSection {
+            region_id,
+            area_m2: area,
+            // An untagged surface is the whole part, where a thin rib is a small share of the area.
+            thickness_m: depths
+                .get(depths.len() / if region_id == 0 { 20 } else { 10 })
+                .copied()
+                .unwrap_or(f64::INFINITY),
+        }
+    }
+
     /// True if any triangle AABB intersects `query`.
     fn any_triangle_intersects(&self, query: Aabb) -> bool {
         let mut stack = [0u32; 64];
@@ -975,6 +1061,30 @@ impl GeometrySource for MeshSource {
         self.flags.clone()
     }
 
+    fn section_survey(&self) -> Option<SectionSurvey> {
+        let mut by_region: std::collections::BTreeMap<u16, Vec<usize>> = Default::default();
+        let (mut volume_m3, mut area_m2) = (0.0f64, 0.0f64);
+        let o = self.bounds.center();
+        for (i, t) in self.tris.iter().enumerate() {
+            by_region.entry(t.region_id).or_default().push(i);
+            let n = cross3(sub3(t.b, t.a), sub3(t.c, t.a));
+            volume_m3 += dot3(sub3(t.a, o), n) as f64 / 6.0;
+            area_m2 += 0.5 * len3(n) as f64;
+        }
+        let samples = (SURVEY_SAMPLES / by_region.len()).clamp(20, 200);
+        let mut regions: Vec<RegionSection> = by_region
+            .par_iter()
+            .map(|(&id, tris)| self.region_section(id, tris, samples))
+            .filter(|r| r.thickness_m.is_finite())
+            .collect();
+        regions.sort_by(|a, b| a.thickness_m.total_cmp(&b.thickness_m));
+        Some(SectionSurvey {
+            volume_m3,
+            area_m2,
+            regions,
+        })
+    }
+
     fn feature_regions(&self) -> &[FeatureRegion] {
         &self.regions
     }
@@ -1020,6 +1130,62 @@ impl GeometrySource for MeshSource {
             }
         }
     }
+}
+
+/// Rays cast by [`GeometrySource::section_survey`], shared between the regions.
+const SURVEY_SAMPLES: usize = 20_000;
+
+fn ray_hits_box(o: [f64; 3], d: [f64; 3], b: &Aabb, t_max: f64) -> bool {
+    let (mut lo, mut hi) = (0.0f64, t_max);
+    for k in 0..3 {
+        let (min, max) = (b.min[k] as f64, b.max[k] as f64);
+        if d[k].abs() < 1e-12 {
+            if o[k] < min || o[k] > max {
+                return false;
+            }
+            continue;
+        }
+        let (a, c) = ((min - o[k]) / d[k], (max - o[k]) / d[k]);
+        lo = lo.max(a.min(c));
+        hi = hi.min(a.max(c));
+    }
+    // Slack for flat boxes, whose two slab distances differ by round-off.
+    lo <= hi + 1e-9
+}
+
+/// Distance along the ray to `tri` when the ray leaves the solid there (Moeller-Trumbore).
+fn ray_exit_through(o: [f64; 3], d: [f64; 3], tri: &Tri) -> Option<f64> {
+    let f = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    // A surface the ray only grazes, or enters through, does not end the section.
+    if dot(f(tri.normal), d) <= 1e-3 {
+        return None;
+    }
+    let a = f(tri.a);
+    let (e1, e2) = (sub(f(tri.b), a), sub(f(tri.c), a));
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    if det == 0.0 {
+        return None;
+    }
+    let s = sub(o, a);
+    let u = dot(s, p) / det;
+    let q = cross(s, e1);
+    let v = dot(d, q) / det;
+    const EDGE: f64 = 1e-9;
+    if u < -EDGE || v < -EDGE || u + v > 1.0 + EDGE {
+        return None;
+    }
+    let t = dot(e2, q) / det;
+    (t > 0.0).then_some(t)
 }
 
 /// Read a mesh file after checking its size against [`MAX_MESH_FILE_BYTES`].

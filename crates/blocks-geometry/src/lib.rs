@@ -29,6 +29,27 @@ pub enum IntervalClass {
     Intersecting,
 }
 
+/// Thickness of the solid behind one named region, measured from the exact surface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionSection {
+    /// `FeatureRegion::id` (`0` = untagged surface).
+    pub region_id: u16,
+    pub area_m2: f64,
+    /// 10th percentile (5th for an untagged surface), by area, of the distance straight through the solid [m]. A percentile
+    /// and not the minimum, so that the feather edge of a wedge does not stand for the face; per
+    /// region, so that a thin rib is not averaged away by the rest of the part.
+    pub thickness_m: f64,
+}
+
+/// Size of a solid and the thickness behind each of its regions, independent of any voxel grid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionSurvey {
+    pub volume_m3: f64,
+    pub area_m2: f64,
+    /// Sorted by thickness, thinnest first.
+    pub regions: Vec<RegionSection>,
+}
+
 /// Common geometry interface consumed by `blocks-grid`.
 ///
 /// Sign convention (standard SDF):
@@ -110,6 +131,11 @@ pub trait GeometrySource: Send + Sync {
     /// that suggests a unit mistake). The engine attaches them to every `ConfidenceReport`.
     fn ingestion_flags(&self) -> Vec<PhysicsFlag> {
         Vec::new()
+    }
+
+    /// Measure the solid's sections, or `None` for a source that has no explicit surface.
+    fn section_survey(&self) -> Option<SectionSurvey> {
+        None
     }
 
     /// Named boundary/body feature regions (`id >= 1`; `0` is reserved for untagged wall/interior).
