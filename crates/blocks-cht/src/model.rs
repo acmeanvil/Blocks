@@ -84,4 +84,66 @@ impl ChtProblem {
             fluid_sequenced: false,
         })
     }
+
+    /// Reject non-physical parameters, non-finite thermal BC values and duplicate inlet/outlet
+    /// thermal conditions (a duplicate used to overwrite the earlier one silently).
+    pub fn validate(&self) -> Result<()> {
+        self.fluid.validate()?;
+        let pos = |name: &str, v: f64| {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(BlocksError::InvalidParameter(format!(
+                    "{name} = {v} must be finite and > 0"
+                )))
+            }
+        };
+        pos("solid_k_w_mk", self.solid_k_w_mk)?;
+        pos("fluid_k_w_mk", self.fluid_k_w_mk)?;
+        pos("fluid_rho_cp_j_m3k", self.fluid_rho_cp_j_m3k)?;
+        pos("t_ref_k", self.t_ref_k)?;
+        pos("energy_tolerance", self.energy_tolerance)?;
+        if self.energy_max_iterations == 0 {
+            return Err(BlocksError::InvalidParameter(
+                "energy_max_iterations must be >= 1".into(),
+            ));
+        }
+        let (mut inlets, mut outlets) = (0usize, 0usize);
+        for bc in &self.thermal_bcs {
+            let ok = match *bc {
+                ChtThermalBc::InletTemperature { temp_k, .. } => {
+                    inlets += 1;
+                    temp_k.is_finite() && temp_k > 0.0
+                }
+                ChtThermalBc::Outlet { .. } => {
+                    outlets += 1;
+                    true
+                }
+                ChtThermalBc::SolidFaceTemperature { temp_k, .. }
+                | ChtThermalBc::RegionTemperature { temp_k, .. } => {
+                    temp_k.is_finite() && temp_k > 0.0
+                }
+                ChtThermalBc::SolidFaceHeatFlux { q_w_m2, .. }
+                | ChtThermalBc::RegionHeatFlux { q_w_m2, .. } => q_w_m2.is_finite(),
+                ChtThermalBc::SolidFacePower { power_w, .. } => power_w.is_finite(),
+                ChtThermalBc::SolidVolumetricHeat { q_w_m3 } => q_w_m3.is_finite(),
+            };
+            if !ok {
+                return Err(BlocksError::InvalidParameter(format!(
+                    "CHT thermal boundary condition {bc:?} carries a non-physical value"
+                )));
+            }
+        }
+        if inlets > 1 || outlets > 1 {
+            return Err(BlocksError::InvalidParameter(format!(
+                "{inlets} inlet temperatures and {outlets} thermal outlets given; at most one of each is supported"
+            )));
+        }
+        if inlets != 1 {
+            return Err(BlocksError::IllPosed(
+                "a CHT study needs exactly one inlet temperature: it is the only temperature reference of the coupled energy equation".into(),
+            ));
+        }
+        Ok(())
+    }
 }

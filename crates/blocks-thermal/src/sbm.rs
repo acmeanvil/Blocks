@@ -5,11 +5,12 @@
 //! onto surrogate interior voxel centers (`phi <= 0`) via the 2nd-order Taylor expansion
 //! `T(x_i) = T_exact - d_i · grad T(x_i)` with `d_i = -phi_i * n_i` (Main & Scovazzi 2018).
 
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use blocks_core::{
-    BlocksError, ConfidenceGrade, ConfidenceReport, EstimatedUncertainty,
-    GeometryResolutionReport, ReadyForPuzzle, Result, unpack_oct_normal,
+    BlocksError, ConfidenceReport, EstimatedUncertainty, PhysicsFlag, Result, check_cancelled,
+    ensure_finite_f64, ensure_finite_scalar, is_converged, unpack_oct_normal,
 };
 use blocks_gpu::WgpuBackend;
 use blocks_grid::{
@@ -17,9 +18,11 @@ use blocks_grid::{
 };
 use rayon::prelude::*;
 
-use crate::gmg::ThermalResult;
+use crate::gmg::{ThermalResult, ensure_thermal_well_posed};
 use crate::model::{ThermalBc, ThermalProblem};
-use crate::operator::ThermalSystemData;
+
+/// Iteration budget of each defect-correction pass's Jacobi-PCG solve.
+const SBM_PASS_MAX_ITERATIONS: usize = 200;
 
 /// V2 Shifted Boundary Method (SBM) Thermal GMG-PCG solver.
 pub struct SbmThermalSolver;
@@ -34,14 +37,38 @@ impl SbmThermalSolver {
         grid: &BrickGrid,
         problem: &ThermalProblem,
         sbm_iters: usize,
+        gpu: Option<&WgpuBackend>,
+    ) -> Result<ThermalResult> {
+        Self::solve_cancellable(grid, problem, sbm_iters, gpu, None)
+    }
+
+    /// [`Self::solve`] with cooperative cancellation, polled every PCG iteration of every pass.
+    /// The SBM interior solve always runs on the CPU; `_gpu` is accepted for API symmetry only.
+    pub fn solve_cancellable(
+        grid: &BrickGrid,
+        problem: &ThermalProblem,
+        sbm_iters: usize,
         _gpu: Option<&WgpuBackend>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<ThermalResult> {
         let t0 = Instant::now();
+        problem.validate()?;
+        if problem.transient_dt_s.is_some() {
+            return Err(BlocksError::UnsupportedFeature {
+                physics: "heat_transfer".into(),
+                feature: "transient step with the Shifted Boundary Method".into(),
+            });
+        }
+        check_cancelled(cancel, "before SBM assembly")?;
         let n = grid.total_voxel_slots();
         let n_bricks = grid.num_bricks();
         if n_bricks == 0 {
             return Err(BlocksError::EmptyDomain);
         }
+        ensure_thermal_well_posed(grid, problem, &|rid| match rid {
+            None => grid.total_surface_area(),
+            Some(r) => grid.region_surface_area(r),
+        })?;
 
         let h = grid.voxel_size as f64;
         let h2 = h * h;
@@ -126,6 +153,8 @@ impl SbmThermalSolver {
         let mut is_surr_dir = vec![false; n];
         let mut diag_base = vec![0.0f64; n];
         let mut rhs_base = vec![0.0f64; n];
+        // `(cell, h*A, T_inf)` of every convective boundary cell, for the reported heat loss.
+        let mut conv_terms: Vec<(usize, f64, f64)> = Vec::new();
 
         for i in 0..n {
             if !active[i] {
@@ -135,7 +164,14 @@ impl SbmThermalSolver {
             let mut has_exterior_nb = false;
             let mut ext_region = 0u16;
             let mut ext_area = 0.0f64;
-            for (dx, dy, dz) in [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+            for (dx, dy, dz) in [
+                (-1, 0, 0),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
                 match nb_of(i, dx, dy, dz) {
                     Some(j) if active[j] => {}
                     Some(j) => {
@@ -161,9 +197,7 @@ impl SbmThermalSolver {
                 h2
             };
 
-            if has_exterior_nb
-                && let Some(t_exact) = match_dirichlet(rid)
-            {
+            if has_exterior_nb && let Some(t_exact) = match_dirichlet(rid) {
                 let nf = if unpack_cell_class(fr) == CELL_CUT_BOUNDARY {
                     unpack_oct_normal(grid.surf_normal_oct[i])
                 } else {
@@ -203,18 +237,15 @@ impl SbmThermalSolver {
                         h_w_m2k,
                         t_inf_k,
                     } => {
-                        if has_exterior_nb
-                            && (region_id.is_none() || region_id == Some(rid))
-                        {
+                        if has_exterior_nb && (region_id.is_none() || region_id == Some(rid)) {
                             let g = h_w_m2k * area;
+                            conv_terms.push((i, g, t_inf_k));
                             diag_base[i] += g;
                             rhs_base[i] += g * t_inf_k;
                         }
                     }
                     ThermalBc::HeatFlux { region_id, q_w_m2 } => {
-                        if has_exterior_nb
-                            && (region_id.is_none() || region_id == Some(rid))
-                        {
+                        if has_exterior_nb && (region_id.is_none() || region_id == Some(rid)) {
                             rhs_base[i] += q_w_m2 * area;
                         }
                     }
@@ -225,12 +256,15 @@ impl SbmThermalSolver {
 
         // Precompute uncut SPD Laplacian neighbors for every active non-Dirichlet cell.
         let mut t_field = vec![0.0f64; n];
+        // SBM shifts Dirichlet data; without a Dirichlet cell there is nothing to shift and
+        // no reference temperature to start from (none is invented).
+        if dir_cells.is_empty() {
+            return Err(BlocksError::IllPosed(
+                "the Shifted Boundary Method needs a temperature boundary condition that resolves to at least one boundary cell; use the standard thermal solver for convection-only problems".into(),
+            ));
+        }
         // Initialize from mean prescribed temperature for fast convergence.
-        let t_init = if !dir_cells.is_empty() {
-            dir_cells.iter().map(|c| c.t_exact).sum::<f64>() / dir_cells.len() as f64
-        } else {
-            300.0
-        };
+        let t_init = dir_cells.iter().map(|c| c.t_exact).sum::<f64>() / dir_cells.len() as f64;
         for i in 0..n {
             if active[i] {
                 t_field[i] = t_init;
@@ -244,8 +278,10 @@ impl SbmThermalSolver {
         //   T_surr = (1 - w)*T_surr + w*(T_exact - d · grad T)
         //   and warm-start solve!
         let mut total_pcg_iters = 0usize;
-        let mut last_rel_res = 0.0f64;
+        // Worst residual over all passes: each pass's interior solve must itself converge.
+        let mut worst_rel_res = 0.0f64;
         let n_passes = sbm_iters + 1;
+        let pass_tol = problem.relative_tolerance.min(1e-6);
 
         for pass in 0..n_passes {
             // Pin surrogate Dirichlet values directly (strong elimination -> 100% SPD!)
@@ -262,7 +298,14 @@ impl SbmThermalSolver {
                 }
                 let mut d = diag_base[i];
                 let mut b_val = rhs_base[i];
-                for (dx, dy, dz) in [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+                for (dx, dy, dz) in [
+                    (-1, 0, 0),
+                    (1, 0, 0),
+                    (0, -1, 0),
+                    (0, 1, 0),
+                    (0, 0, -1),
+                    (0, 0, 1),
+                ] {
                     if let Some(j) = nb_of(i, dx, dy, dz)
                         && active[j]
                     {
@@ -285,11 +328,12 @@ impl SbmThermalSolver {
                 &diag,
                 &rhs,
                 &mut t_field,
-                problem.relative_tolerance.min(1e-6),
-                200,
-            );
+                pass_tol,
+                SBM_PASS_MAX_ITERATIONS,
+                cancel,
+            )?;
             total_pcg_iters += iters;
-            last_rel_res = rel_res;
+            worst_rel_res = worst_rel_res.max(rel_res);
 
             if pass + 1 < n_passes {
                 // Compute interior gradient at each surrogate Dirichlet cell & apply 2nd-order Taylor shift!
@@ -305,13 +349,16 @@ impl SbmThermalSolver {
         }
 
         // Compute exact SBM boundary heat flows & temperature extrema.
+        let active_field: Vec<f64> = (0..n).filter(|&i| active[i]).map(|i| t_field[i]).collect();
+        ensure_finite_f64("SBM temperature field", &active_field)?;
+        if active_field.is_empty() {
+            return Err(BlocksError::EmptyDomain);
+        }
         let mut min_t = f64::INFINITY;
         let mut max_t = f64::NEG_INFINITY;
-        for i in 0..n {
-            if active[i] {
-                min_t = min_t.min(t_field[i]);
-                max_t = max_t.max(t_field[i]);
-            }
+        for &t in &active_field {
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
         }
         // Also include exact prescribed boundary temperatures in min/max.
         for dc in &dir_cells {
@@ -324,7 +371,14 @@ impl SbmThermalSolver {
         let mut dir_heat_in = 0.0f64;
         for dc in &dir_cells {
             let mut flux_cell = 0.0f64;
-            for (dx, dy, dz) in [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+            for (dx, dy, dz) in [
+                (-1, 0, 0),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
                 if let Some(j) = nb_of(dc.idx, dx, dy, dz)
                     && active[j]
                     && !is_surr_dir[j]
@@ -336,40 +390,52 @@ impl SbmThermalSolver {
                 dir_heat_in += flux_cell;
             }
         }
-        let _ = (ThermalSystemData::build, dir_cells.first().map(|c| (c.normal, c.area)));
+        let _ = dir_cells.first().map(|c| (c.normal, c.area));
+        ensure_finite_scalar("SBM Dirichlet heat inflow", dir_heat_in)?;
+        ensure_finite_scalar("SBM relative residual", worst_rel_res)?;
+
+        // The real residual decides convergence; nothing is declared "converged" by fiat.
+        let converged = is_converged(worst_rel_res, pass_tol);
+        let mut flags = Vec::new();
+        if !converged {
+            flags.push(PhysicsFlag::error(
+                "thermal_unconverged",
+                format!(
+                    "SBM interior PCG stopped at rel_res={worst_rel_res:.2e} (tolerance {pass_tol:.1e}) within {SBM_PASS_MAX_ITERATIONS} iterations per pass; the temperature field is not a solution of the model."
+                ),
+            ));
+        }
+        let conv_loss: f64 = conv_terms
+            .iter()
+            .map(|&(i, g, t_inf)| g * (t_field[i] - t_inf))
+            .sum();
+        ensure_finite_scalar("SBM convective heat loss", conv_loss)?;
 
         let solve_time_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let confidence = ConfidenceReport {
-            overall_grade: ConfidenceGrade::BallparkReliable,
-            estimated_uncertainty: EstimatedUncertainty {
-                primary_field_pct: Some(1.0),
-                peak_gradient_pct: Some(2.0),
-                method: "sbm_v2_taylor_shift".into(),
-            },
-            geometry_resolution: GeometryResolutionReport {
-                voxel_size_m: grid.voxel_size,
-                active_bricks: n_bricks,
-                active_voxels: active.iter().filter(|&&a| a).count(),
-                cut_voxels: grid.stats.cut_boundary_voxels,
-                min_wall_voxels: None,
-                underresolved_regions: vec![],
-            },
-            physics_flags: vec![],
-            omitted_physics: vec![],
-            ready_for_puzzle: ReadyForPuzzle {
-                recommended: false,
-                reason: "V2 SBM thermal solution converged with 2nd-order curved boundary shift.".into(),
-            },
-        };
+        let confidence = ConfidenceReport::from_evidence(
+            EstimatedUncertainty::not_estimated(),
+            grid.resolution_report(active.iter().filter(|&&a| a).count()),
+            flags,
+            vec![
+                "radiation".into(),
+                "temperature_dependent_properties".into(),
+            ],
+        );
 
         Ok(ThermalResult {
             temperature_k: t_field.into_iter().map(|v| v as f32).collect(),
             min_temp_k: min_t,
             max_temp_k: max_t,
-            convective_heat_loss_w: 0.0,
+            // Convective loss is evaluated from the converged field (it was reported as a
+            // constant 0.0 before, whatever the boundary conditions).
+            convective_heat_loss_w: conv_loss,
             dirichlet_heat_in_w: dir_heat_in,
             iterations: total_pcg_iters,
-            relative_residual: last_rel_res,
+            relative_residual: worst_rel_res,
+            converged,
+            // The SBM solver builds its own start field; it never consumes a warm guess.
+            warm_start_used: false,
+            coarse_solver_fallback: false,
             solve_time_ms,
             confidence,
         })
@@ -428,8 +494,10 @@ fn solve_uncut_spd_pcg(
     x: &mut [f64],
     rel_tol: f64,
     max_iters: usize,
-) -> (usize, f64) {
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, f64)> {
     let n = x.len();
+    ensure_finite_f64("SBM right-hand side", rhs)?;
     let apply = |u: &[f64], out: &mut [f64]| {
         out.par_iter_mut().enumerate().for_each(|(i, yi)| {
             if !active[i] || is_dir[i] {
@@ -442,7 +510,14 @@ fn solve_uncut_spd_pcg(
             let ly = ((li >> 3) & 7) as i32;
             let lz = ((li >> 6) & 7) as i32;
             let mut sum = diag[i] * u[i];
-            for (dx, dy, dz) in [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+            for (dx, dy, dz) in [
+                (-1, 0, 0),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
                 let (bx, nx) = if lx + dx < 0 {
                     (0usize, 7usize)
                 } else if lx + dx >= 8 {
@@ -489,19 +564,36 @@ fn solve_uncut_spd_pcg(
         .par_iter()
         .zip(ax.par_iter())
         .enumerate()
-        .map(|(i, (&bi, &ai))| if active[i] && !is_dir[i] { bi - ai } else { 0.0 })
+        .map(|(i, (&bi, &ai))| {
+            if active[i] && !is_dir[i] {
+                bi - ai
+            } else {
+                0.0
+            }
+        })
         .collect();
     let b_norm = dot(rhs, rhs).sqrt().max(1e-30);
     let mut rel_res = dot(&r, &r).sqrt() / b_norm;
-    if rel_res <= rel_tol {
-        return (0, rel_res);
+    if !rel_res.is_finite() {
+        return Err(BlocksError::NonFiniteResult(format!(
+            "SBM initial residual is {rel_res}"
+        )));
+    }
+    if is_converged(rel_res, rel_tol) {
+        return Ok((0, rel_res));
     }
 
     let mut z: Vec<f64> = r
         .par_iter()
         .zip(diag.par_iter())
         .enumerate()
-        .map(|(i, (&ri, &di))| if active[i] && !is_dir[i] { ri / di } else { 0.0 })
+        .map(|(i, (&ri, &di))| {
+            if active[i] && !is_dir[i] {
+                ri / di
+            } else {
+                0.0
+            }
+        })
         .collect();
     let mut p = z.clone();
     let mut rz = dot(&r, &z);
@@ -509,9 +601,15 @@ fn solve_uncut_spd_pcg(
     let mut iters = 0usize;
 
     for iter in 1..=max_iters {
+        check_cancelled(cancel, "SBM PCG iteration")?;
         iters = iter;
         apply(&p, &mut ap);
         let pap = dot(&p, &ap);
+        if !pap.is_finite() || !rz.is_finite() {
+            return Err(BlocksError::NonFiniteResult(format!(
+                "SBM PCG broke down at iteration {iter}: p'Ap = {pap}, r'z = {rz}"
+            )));
+        }
         if pap <= 1e-35 {
             break;
         }
@@ -528,7 +626,12 @@ fn solve_uncut_spd_pcg(
             .zip(ap.par_iter())
             .for_each(|(ri, &api)| *ri -= alpha * api);
         rel_res = dot(&r, &r).sqrt() / b_norm;
-        if rel_res <= rel_tol {
+        if !rel_res.is_finite() {
+            return Err(BlocksError::NonFiniteResult(format!(
+                "SBM PCG residual became {rel_res} at iteration {iter}"
+            )));
+        }
+        if is_converged(rel_res, rel_tol) {
             break;
         }
         z.par_iter_mut()
@@ -536,7 +639,11 @@ fn solve_uncut_spd_pcg(
             .zip(diag.par_iter())
             .enumerate()
             .for_each(|(i, ((zi, &ri), &di))| {
-                *zi = if active[i] && !is_dir[i] { ri / di } else { 0.0 };
+                *zi = if active[i] && !is_dir[i] {
+                    ri / di
+                } else {
+                    0.0
+                };
             });
         let rz_new = dot(&r, &z);
         let beta = rz_new / rz.max(1e-35);
@@ -546,7 +653,7 @@ fn solve_uncut_spd_pcg(
         rz = rz_new;
     }
 
-    (iters, rel_res)
+    Ok((iters, rel_res))
 }
 
 #[cfg(test)]
@@ -570,8 +677,16 @@ mod tests {
                 r_out,
                 length,
                 regions: vec![
-                    FeatureRegion { id: 1, name: "inner_wall".into(), entity_ref: None },
-                    FeatureRegion { id: 2, name: "outer_wall".into(), entity_ref: None },
+                    FeatureRegion {
+                        id: 1,
+                        name: "inner_wall".into(),
+                        entity_ref: None,
+                    },
+                    FeatureRegion {
+                        id: 2,
+                        name: "outer_wall".into(),
+                        entity_ref: None,
+                    },
                 ],
             }
         }
@@ -579,16 +694,22 @@ mod tests {
 
     impl GeometrySource for HollowCylinderSdf {
         fn bounds(&self) -> Aabb {
-            Aabb::new([-self.r_out, -self.r_out, 0.0], [self.r_out, self.r_out, self.length])
+            Aabb::new(
+                [-self.r_out, -self.r_out, 0.0],
+                [self.r_out, self.r_out, self.length],
+            )
         }
         fn content_hash(&self) -> u64 {
             0x5B40_C711
         }
         fn classify_aabb(&self, aabb: Aabb, margin: f32) -> IntervalClass {
             let b = self.bounds().padded(margin);
-            if aabb.max[0] < b.min[0] || aabb.min[0] > b.max[0]
-                || aabb.max[1] < b.min[1] || aabb.min[1] > b.max[1]
-                || aabb.max[2] < b.min[2] || aabb.min[2] > b.max[2]
+            if aabb.max[0] < b.min[0]
+                || aabb.min[0] > b.max[0]
+                || aabb.max[1] < b.min[1]
+                || aabb.min[1] > b.max[1]
+                || aabb.max[2] < b.min[2]
+                || aabb.min[2] > b.max[2]
             {
                 IntervalClass::CompletelyOutside
             } else {
@@ -643,8 +764,14 @@ mod tests {
         let prob = ThermalProblem::steady(
             &mat,
             vec![
-                ThermalBc::Temperature { region_id: Some(1), temp_k: t_in },
-                ThermalBc::Temperature { region_id: Some(2), temp_k: t_out },
+                ThermalBc::Temperature {
+                    region_id: Some(1),
+                    temp_k: t_in,
+                },
+                ThermalBc::Temperature {
+                    region_id: Some(2),
+                    temp_k: t_out,
+                },
             ],
         )
         .unwrap();
@@ -673,7 +800,8 @@ mod tests {
                 for ly in 0..BRICK_DIM {
                     let y = grid.origin[1] + (by as usize * BRICK_DIM + ly) as f32 * h + 0.5 * h;
                     for lx in 0..BRICK_DIM {
-                        let x = grid.origin[0] + (bx as usize * BRICK_DIM + lx) as f32 * h + 0.5 * h;
+                        let x =
+                            grid.origin[0] + (bx as usize * BRICK_DIM + lx) as f32 * h + 0.5 * h;
                         let idx = base + lx + BRICK_DIM * (ly + BRICK_DIM * lz);
                         if grid.phi[idx] < -1.1 * h {
                             let r = ((x * x + y * y) as f64).sqrt();
@@ -710,6 +838,9 @@ mod tests {
             rms_sbm < 0.8,
             "SBM RMS temperature error {rms_sbm:.3} K exceeded 0.8 K (<0.8% of 100 K delta)"
         );
-        assert!(q_err_sbm < 3.0, "SBM heat flux err {q_err_sbm:.2}% exceeded 3%");
+        assert!(
+            q_err_sbm < 3.0,
+            "SBM heat flux err {q_err_sbm:.2}% exceeded 3%"
+        );
     }
 }

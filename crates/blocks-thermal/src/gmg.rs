@@ -2,11 +2,12 @@
 //! thermal solver on `8³` bricks with exact `f64` coarse Cholesky, warm-starting, and
 //! free 2-level GMG Richardson uncertainty estimation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use blocks_core::{
-    BlocksError, ConfidenceGrade, ConfidenceReport, EstimatedUncertainty, FlagSeverity,
-    GeometryResolutionReport, PhysicsFlag, ReadyForPuzzle, Result,
+    BlocksError, ConfidenceReport, EstimatedUncertainty, PhysicsFlag, Result, check_cancelled,
+    ensure_finite_f32, ensure_finite_scalar, is_converged, is_unconverged,
 };
 use blocks_gpu::{DenseCholesky, WgpuBackend};
 use blocks_grid::{BRICK_DIM, BRICK_VOL, BrickGrid, EMPTY_BRICK};
@@ -240,7 +241,7 @@ impl CoarseLevel {
     /// Assemble exact `f64` SPD dense matrix at Level 3 (`1³` per brick) and factorize via Cholesky.
     fn build_cholesky(&self, grid: &BrickGrid) -> Option<DenseCholesky> {
         let n = grid.num_bricks();
-        if self.dim != 1 || n == 0 || n > 1024 {
+        if self.dim != 1 || n == 0 || n > COARSE_CHOLESKY_MAX_BRICKS {
             return None;
         }
         let mut mat = vec![0.0f64; n * n];
@@ -392,6 +393,9 @@ fn dot_f64_cpu(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
+/// Largest brick count whose coarsest (one cell per brick) level is solved by dense Cholesky.
+pub const COARSE_CHOLESKY_MAX_BRICKS: usize = 1024;
+
 /// Output of a `blocks-thermal` solve.
 #[derive(Clone, Debug)]
 pub struct ThermalResult {
@@ -405,8 +409,60 @@ pub struct ThermalResult {
     pub dirichlet_heat_in_w: f64,
     pub iterations: usize,
     pub relative_residual: f64,
+    /// `true` only when `relative_residual <= relative_tolerance` (NaN-safe).
+    pub converged: bool,
+    /// `true` only when the caller's initial guess was actually used to start the iteration.
+    pub warm_start_used: bool,
+    /// `true` when the coarsest multigrid level could not be solved exactly.
+    pub coarse_solver_fallback: bool,
     pub solve_time_ms: f64,
     pub confidence: ConfidenceReport,
+}
+
+/// Pre-solve well-posedness checks shared by the GMG and SBM thermal solvers (N-4):
+/// every surface BC must resolve to carried boundary area at this `h`, and a steady problem
+/// needs a temperature reference (a `Temperature` or `Convection` BC), otherwise the operator
+/// is singular and any constant can be added to the answer.
+pub(crate) fn ensure_thermal_well_posed(
+    grid: &BrickGrid,
+    problem: &ThermalProblem,
+    carried_area_m2: &dyn Fn(Option<u16>) -> f64,
+) -> Result<()> {
+    let region_name = |rid: Option<u16>| -> String {
+        match rid {
+            None => "the whole boundary".to_string(),
+            Some(id) => grid
+                .regions
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| format!("region '{}' (id {id})", r.name))
+                .unwrap_or_else(|| format!("region id {id}")),
+        }
+    };
+    let mut has_reference = false;
+    for bc in &problem.bcs {
+        let (kind, rid, is_reference) = match *bc {
+            ThermalBc::Temperature { region_id, .. } => ("temperature", region_id, true),
+            ThermalBc::Convection { region_id, .. } => ("convection", region_id, true),
+            ThermalBc::HeatFlux { region_id, .. } => ("heat_flux", region_id, false),
+            ThermalBc::HeatGeneration { .. } => continue,
+        };
+        let area = carried_area_m2(rid);
+        if area.is_nan() || area <= 0.0 {
+            return Err(BlocksError::IllPosed(format!(
+                "{kind} boundary condition targets {} which resolves to zero boundary area at voxel size {:.4e} m; refine the grid or fix the selection",
+                region_name(rid),
+                grid.voxel_size
+            )));
+        }
+        has_reference |= is_reference;
+    }
+    if problem.transient_dt_s.is_none() && !has_reference {
+        return Err(BlocksError::IllPosed(
+            "steady thermal problem has no temperature or convection boundary condition; the temperature level is undetermined (singular system)".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Matrix-free Thermal GMG + Hybrid PCG solver.
@@ -423,14 +479,48 @@ impl ThermalSolver {
         prev_transient_temp: Option<&[f32]>,
         gpu: Option<&WgpuBackend>,
     ) -> Result<ThermalResult> {
+        Self::solve_cancellable(grid, problem, initial_guess, prev_transient_temp, gpu, None)
+    }
+
+    /// [`Self::solve`] with cooperative cancellation, polled once per PCG iteration.
+    pub fn solve_cancellable(
+        grid: &BrickGrid,
+        problem: &ThermalProblem,
+        initial_guess: Option<&[f32]>,
+        prev_transient_temp: Option<&[f32]>,
+        gpu: Option<&WgpuBackend>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ThermalResult> {
         let t0 = Instant::now();
+        problem.validate()?;
+        check_cancelled(cancel, "before thermal assembly")?;
         let n = grid.total_voxel_slots();
         let n_bricks = grid.num_bricks();
         if n_bricks == 0 {
             return Err(BlocksError::EmptyDomain);
         }
+        match (problem.transient_dt_s, prev_transient_temp) {
+            (Some(_), None) => {
+                return Err(BlocksError::InvalidParameter(
+                    "transient thermal step needs the previous temperature field".into(),
+                ));
+            }
+            (_, Some(prev)) => {
+                if prev.len() != n {
+                    return Err(BlocksError::InvalidParameter(format!(
+                        "previous temperature field has {} entries, grid has {n} voxel slots",
+                        prev.len()
+                    )));
+                }
+                ensure_finite_f32("previous temperature field", prev)?;
+            }
+            _ => {}
+        }
 
         let sys = ThermalSystemData::build(grid, problem, prev_transient_temp);
+        ensure_thermal_well_posed(grid, problem, &|rid| sys.carried_area_m2(rid))?;
+        ensure_finite_f32("thermal right-hand side", &sys.rhs)?;
+        ensure_finite_f32("thermal operator diagonal", &sys.diag_total)?;
         let l1 = CoarseLevel::restrict_from_fine(
             grid,
             BRICK_DIM,
@@ -456,8 +546,20 @@ impl ThermalSolver {
             grid.voxel_size * 8.0,
         );
         let coarse_chol = l3.build_cholesky(grid);
+        let coarse_fallback_reason: Option<String> = if coarse_chol.is_some() {
+            None
+        } else if n_bricks > COARSE_CHOLESKY_MAX_BRICKS {
+            Some(format!(
+                "{n_bricks} bricks exceed the {COARSE_CHOLESKY_MAX_BRICKS}-brick dense Cholesky limit"
+            ))
+        } else {
+            Some("dense Cholesky factorisation of the coarsest level failed".into())
+        };
+        let coarse_solve_failed = AtomicBool::new(false);
 
-        let gpu_op = gpu.map(|g| ThermalGpuOperator::new(g, grid, &sys));
+        let gpu_op = gpu
+            .map(|g| ThermalGpuOperator::new(g, grid, &sys))
+            .transpose()?;
 
         let apply_fine = |x: &[f32], out: &mut [f32]| -> Result<()> {
             if let Some(op) = &gpu_op {
@@ -509,8 +611,18 @@ impl ThermalSolver {
             let u3: Vec<f32> = if let Some(chol) = &coarse_chol {
                 let rhs64: Vec<f64> = r3.iter().map(|&v| v as f64).collect();
                 match chol.solve(&rhs64) {
-                    Ok(sol64) => sol64.into_iter().map(|v| v as f32).collect(),
-                    Err(_) => vec![0.0f32; r3.len()],
+                    Ok(sol64) if sol64.iter().all(|v| v.is_finite()) => {
+                        sol64.into_iter().map(|v| v as f32).collect()
+                    }
+                    _ => {
+                        // Never swallow this: fall back to smoothing and record it.
+                        coarse_solve_failed.store(true, Ordering::Relaxed);
+                        let mut u3_it = vec![0.0f32; r3.len()];
+                        for _ in 0..20 {
+                            l3.jacobi_sweep(grid, &mut u3_it, &r3, 0.67);
+                        }
+                        u3_it
+                    }
                 }
             } else {
                 let mut u3_it = vec![0.0f32; r3.len()];
@@ -538,9 +650,12 @@ impl ThermalSolver {
         };
 
         // Hybrid PCG outer loop (f64 exact scalar reductions!)
-        let mut x = match initial_guess {
-            Some(g) if g.len() == n => g.to_vec(),
-            _ => vec![0.0f32; n],
+        let usable_guess =
+            initial_guess.filter(|g| g.len() == n && g.iter().all(|v| v.is_finite()));
+        let warm_start_used = usable_guess.is_some();
+        let mut x = match usable_guess {
+            Some(g) => g.to_vec(),
+            None => vec![0.0f32; n],
         };
         let mut ax = vec![0.0f32; n];
         apply_fine(&x, &mut ax)?;
@@ -556,17 +671,23 @@ impl ThermalSolver {
         let mut rel_res = dot_f64_cpu(&r, &r).sqrt() / rhs_norm;
         let mut iters = 0usize;
 
-        if rel_res > problem.relative_tolerance {
+        if is_unconverged(rel_res, problem.relative_tolerance) {
             let mut z = v_cycle(&r);
             let mut p = z.clone();
             let mut rz = dot_f64_cpu(&r, &z);
             let mut ap = vec![0.0f32; n];
 
             for iter in 1..=problem.max_iterations {
+                check_cancelled(cancel, "thermal PCG iteration")?;
                 iters = iter;
                 apply_fine(&p, &mut ap)?;
                 let pap = dot_f64_cpu(&p, &ap);
-                if pap <= 1e-30 || !pap.is_finite() {
+                if !pap.is_finite() || !rz.is_finite() {
+                    return Err(BlocksError::NonFiniteResult(format!(
+                        "thermal PCG broke down at iteration {iter}: p'Ap = {pap}, r'z = {rz}"
+                    )));
+                }
+                if pap <= 1e-30 {
                     break;
                 }
                 let alpha = rz / pap;
@@ -579,7 +700,12 @@ impl ThermalSolver {
                 });
 
                 rel_res = dot_f64_cpu(&r, &r).sqrt() / rhs_norm;
-                if rel_res <= problem.relative_tolerance {
+                if !rel_res.is_finite() {
+                    return Err(BlocksError::NonFiniteResult(format!(
+                        "thermal PCG residual became {rel_res} at iteration {iter}"
+                    )));
+                }
+                if is_converged(rel_res, problem.relative_tolerance) {
                     break;
                 }
                 z = v_cycle(&r);
@@ -594,75 +720,50 @@ impl ThermalSolver {
                 rz = rz_new;
             }
         }
+        ensure_finite_f32("temperature field", &x)?;
+        ensure_finite_scalar("thermal relative residual", rel_res)?;
 
-        // Compute thermal metrics + free 2-level GMG Richardson uncertainty estimate!
-        let (min_t, max_t, conv_loss, dir_in) = compute_thermal_metrics(grid, problem, &sys, &x);
+        let (min_t, max_t, conv_loss, dir_in) = compute_thermal_metrics(problem, &sys, &x)?;
 
-        // Compare fine solution against Level-1 coarse solve (1 cheap coarse V-cycle on L1!)
-        let r1_full = restrict_rhs(&sys.rhs, n_bricks, BRICK_DIM);
-        let mut u1_coarse = vec![0.0f32; r1_full.len()];
-        // Initialize from averaged fine temperature for 2-step coarse check
-        for _ in 0..8 {
-            l1.jacobi_sweep(grid, &mut u1_coarse, &r1_full, 0.67);
-        }
-        let mut u1_prol = vec![0.0f32; n];
-        prolongate_add(&u1_coarse, &sys.active_vol, &mut u1_prol, n_bricks, BRICK_DIM);
-        // Smooth discrepancy metric over active cells
-        let delta_t_range = (max_t - min_t).max(1.0);
-        let mut l2_diff_sq = 0.0f64;
-        let mut active_cnt = 0usize;
-        for i in 0..n {
-            if sys.active_vol[i] >= 0.5 {
-                let diff = (x[i] - u1_prol[i]) as f64;
-                l2_diff_sq += diff * diff;
-                active_cnt += 1;
-            }
-        }
-        let est_pct = if active_cnt > 0 {
-            ((l2_diff_sq / active_cnt as f64).sqrt() / delta_t_range * 100.0).min(100.0) as f32
-        } else {
-            0.0
-        };
-
+        let converged = is_converged(rel_res, problem.relative_tolerance);
         let mut flags = Vec::new();
-        if rel_res > problem.relative_tolerance {
-            flags.push(PhysicsFlag {
-                code: "thermal_unconverged".into(),
-                severity: FlagSeverity::Warning,
-                message: format!(
-                    "Thermal PCG-GMG stopped at rel_res={rel_res:.2e} after {iters} iterations."
+        if !converged {
+            flags.push(PhysicsFlag::error(
+                "thermal_unconverged",
+                format!(
+                    "Thermal PCG-GMG stopped at rel_res={rel_res:.2e} (tolerance {:.1e}) after {iters} iterations; the temperature field is not a solution of the model.",
+                    problem.relative_tolerance
                 ),
-            });
+            ));
         }
-        let grade = if rel_res <= problem.relative_tolerance {
-            ConfidenceGrade::BallparkReliable
-        } else {
-            ConfidenceGrade::DirectionalOnly
-        };
+        let coarse_solver_fallback =
+            coarse_fallback_reason.is_some() || coarse_solve_failed.load(Ordering::Relaxed);
+        if coarse_solver_fallback {
+            flags.push(PhysicsFlag::warning(
+                "coarse_solver_fallback",
+                format!(
+                    "Coarsest thermal multigrid level is smoothed with 20 Jacobi sweeps instead of an exact solve: {}. Convergence is slower and may stall.",
+                    coarse_fallback_reason
+                        .clone()
+                        .unwrap_or_else(|| "coarse Cholesky back-substitution failed at run time".into())
+                ),
+            ));
+        }
+        flags.extend(boundary_area_flags(&sys));
 
-        let confidence = ConfidenceReport {
-            overall_grade: grade,
-            estimated_uncertainty: EstimatedUncertainty {
-                primary_field_pct: Some(est_pct),
-                peak_gradient_pct: None,
-                method: "two_level_gmg_richardson".into(),
-            },
-            geometry_resolution: GeometryResolutionReport {
-                voxel_size_m: grid.voxel_size,
-                active_bricks: n_bricks,
-                active_voxels: grid.stats.interior_solid_voxels + grid.stats.cut_boundary_voxels,
-                cut_voxels: grid.stats.cut_boundary_voxels,
-                min_wall_voxels: None,
-                underresolved_regions: Vec::new(),
-            },
-            physics_flags: flags,
-            omitted_physics: Vec::new(),
-            ready_for_puzzle: ReadyForPuzzle {
-                recommended: false,
-                reason: "Linear steady/transient thermal check within Blocks inline envelope."
-                    .into(),
-            },
-        };
+        let confidence = ConfidenceReport::from_evidence(
+            // A single-grid solve carries no discretisation-error estimate; the two-level
+            // estimate is attached by `crate::estimate::attach_two_level_estimate`.
+            EstimatedUncertainty::not_estimated(),
+            grid.resolution_report(
+                grid.stats.interior_solid_voxels + grid.stats.cut_boundary_voxels,
+            ),
+            flags,
+            vec![
+                "radiation".into(),
+                "temperature_dependent_properties".into(),
+            ],
+        );
 
         Ok(ThermalResult {
             temperature_k: x,
@@ -672,65 +773,102 @@ impl ThermalSolver {
             dirichlet_heat_in_w: dir_in,
             iterations: iters,
             relative_residual: rel_res,
+            converged,
+            warm_start_used,
+            coarse_solver_fallback,
             solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
             confidence,
         })
     }
 }
 
+/// Flags describing what happened to boundary area on sliver cut cells.
+pub(crate) fn boundary_area_flags(sys: &ThermalSystemData) -> Vec<PhysicsFlag> {
+    let mut flags = Vec::new();
+    let carried: f64 = sys.boundary_patches.iter().map(|p| p.area_m2).sum();
+    if sys.redistributed_bc_area_m2 > 0.0 {
+        flags.push(PhysicsFlag::info(
+            "sliver_bc_area_redistributed",
+            format!(
+                "{:.3e} m² of boundary area on cut cells below {:.0}% volume fraction was carried by the inward neighbour ({:.1}% of the surface).",
+                sys.redistributed_bc_area_m2,
+                crate::operator::V_MIN * 100.0,
+                100.0 * sys.redistributed_bc_area_m2 / carried.max(1e-300)
+            ),
+        ));
+    }
+    if sys.orphaned_bc_area_m2 > 1e-3 * (carried + sys.orphaned_bc_area_m2) {
+        flags.push(PhysicsFlag::warning(
+            "bc_area_dropped",
+            format!(
+                "{:.3e} m² of boundary area ({:.1}% of the surface) sits on isolated sliver cells with no active neighbour and carries no boundary condition.",
+                sys.orphaned_bc_area_m2,
+                100.0 * sys.orphaned_bc_area_m2 / (carried + sys.orphaned_bc_area_m2)
+            ),
+        ));
+    }
+    flags
+}
+
+/// Temperature extrema and boundary heat flows. Fails rather than reporting `0.0` when there is
+/// no active voxel or a value is non-finite.
 fn compute_thermal_metrics(
-    grid: &BrickGrid,
     problem: &ThermalProblem,
     sys: &ThermalSystemData,
     t: &[f32],
-) -> (f64, f64, f64, f64) {
+) -> Result<(f64, f64, f64, f64)> {
     let mut min_t = f64::INFINITY;
     let mut max_t = f64::NEG_INFINITY;
-    let mut conv_loss = 0.0f64;
-    let mut dir_in = 0.0f64;
-    let h = grid.voxel_size as f64;
-    let k = problem.conductivity_w_mk;
-
-    for i in 0..t.len() {
-        let v = sys.active_vol[i];
-        if v <= 0.0 {
+    let mut active = 0usize;
+    for (i, &ti) in t.iter().enumerate() {
+        if sys.active_vol[i] <= 0.0 {
             continue;
         }
-        let ti = t[i] as f64;
+        let ti = ti as f64;
+        if !ti.is_finite() {
+            return Err(BlocksError::NonFiniteResult(format!(
+                "temperature of voxel {i} is {ti}"
+            )));
+        }
+        active += 1;
         min_t = min_t.min(ti);
         max_t = max_t.max(ti);
+    }
+    if active == 0 {
+        return Err(BlocksError::EmptyDomain);
+    }
 
-        let area = grid.surf_area[i] as f64;
-        if area > 0.0 {
-            let rid = blocks_grid::unpack_region_id(grid.flags_region[i]);
-            for bc in &problem.bcs {
-                match *bc {
-                    ThermalBc::Convection {
-                        region_id,
-                        h_w_m2k,
-                        t_inf_k,
-                    } => {
-                        if region_id.is_none_or(|r| r == rid) {
-                            conv_loss += h_w_m2k * area * (ti - t_inf_k);
-                        }
+    let k = problem.conductivity_w_mk;
+    let mut conv_loss = 0.0f64;
+    let mut dir_in = 0.0f64;
+    for patch in &sys.boundary_patches {
+        let ti = t[patch.voxel] as f64;
+        for bc in &problem.bcs {
+            match *bc {
+                ThermalBc::Convection {
+                    region_id,
+                    h_w_m2k,
+                    t_inf_k,
+                } => {
+                    if region_id.is_none_or(|r| r == patch.region_id) {
+                        conv_loss += h_w_m2k * patch.area_m2 * (ti - t_inf_k);
                     }
-                    ThermalBc::Temperature { region_id, temp_k } => {
-                        if region_id.is_none_or(|r| r == rid) {
-                            let d_eff = (0.5 * v as f64 * h).max(0.05 * h);
-                            let g_dir = k * area / d_eff;
-                            dir_in += g_dir * (temp_k - ti);
-                        }
-                    }
-                    _ => {}
                 }
+                ThermalBc::Temperature { region_id, temp_k }
+                    if region_id.is_none_or(|r| r == patch.region_id) =>
+                {
+                    dir_in += k * patch.area_m2 / patch.d_eff_m * (temp_k - ti);
+                }
+                _ => {}
             }
         }
     }
-    if !min_t.is_finite() {
-        min_t = 0.0;
-        max_t = 0.0;
-    }
-    (min_t, max_t, conv_loss, dir_in)
+    Ok((
+        ensure_finite_scalar("minimum temperature", min_t)?,
+        ensure_finite_scalar("maximum temperature", max_t)?,
+        ensure_finite_scalar("convective heat loss", conv_loss)?,
+        ensure_finite_scalar("Dirichlet heat inflow", dir_in)?,
+    ))
 }
 
 #[cfg(test)]
@@ -757,9 +895,21 @@ mod tests {
                 r_out,
                 length,
                 regions: vec![
-                    FeatureRegion { id: 1, name: "inner_wall".into(), entity_ref: None },
-                    FeatureRegion { id: 2, name: "outer_wall".into(), entity_ref: None },
-                    FeatureRegion { id: 3, name: "end_caps".into(), entity_ref: None },
+                    FeatureRegion {
+                        id: 1,
+                        name: "inner_wall".into(),
+                        entity_ref: None,
+                    },
+                    FeatureRegion {
+                        id: 2,
+                        name: "outer_wall".into(),
+                        entity_ref: None,
+                    },
+                    FeatureRegion {
+                        id: 3,
+                        name: "end_caps".into(),
+                        entity_ref: None,
+                    },
                 ],
             }
         }
@@ -767,7 +917,10 @@ mod tests {
 
     impl GeometrySource for HollowCylinderSdf {
         fn bounds(&self) -> Aabb {
-            Aabb::new([-self.r_out, -self.r_out, 0.0], [self.r_out, self.r_out, self.length])
+            Aabb::new(
+                [-self.r_out, -self.r_out, 0.0],
+                [self.r_out, self.r_out, self.length],
+            )
         }
         fn content_hash(&self) -> u64 {
             0xC117_0001
@@ -839,26 +992,47 @@ mod tests {
         let q_exact = (h_conv * perimeter * k * area_c).sqrt()
             * (t_b - t_inf)
             * ((ml.sinh() + tip_ratio * ml.cosh()) / (ml.cosh() + tip_ratio * ml.sinh()));
-        let t_tip_exact =
-            t_inf + (t_b - t_inf) / (ml.cosh() + tip_ratio * ml.sinh());
+        let t_tip_exact = t_inf + (t_b - t_inf) / (ml.cosh() + tip_ratio * ml.sinh());
 
         let fin = BoxSdf::new([0.0, 0.0, 0.0], [l as f32, w as f32, w as f32]);
         let grid = BrickGrid::build(&fin, 0.00125, DomainMode::SolidOnly).unwrap();
         let bcs = vec![
-            ThermalBc::Temperature { region_id: Some(1), temp_k: t_b },
-            ThermalBc::Convection { region_id: Some(2), h_w_m2k: h_conv, t_inf_k: t_inf },
-            ThermalBc::Convection { region_id: Some(3), h_w_m2k: h_conv, t_inf_k: t_inf },
-            ThermalBc::Convection { region_id: Some(4), h_w_m2k: h_conv, t_inf_k: t_inf },
-            ThermalBc::Convection { region_id: Some(5), h_w_m2k: h_conv, t_inf_k: t_inf },
-            ThermalBc::Convection { region_id: Some(6), h_w_m2k: h_conv, t_inf_k: t_inf },
+            ThermalBc::Temperature {
+                region_id: Some(1),
+                temp_k: t_b,
+            },
+            ThermalBc::Convection {
+                region_id: Some(2),
+                h_w_m2k: h_conv,
+                t_inf_k: t_inf,
+            },
+            ThermalBc::Convection {
+                region_id: Some(3),
+                h_w_m2k: h_conv,
+                t_inf_k: t_inf,
+            },
+            ThermalBc::Convection {
+                region_id: Some(4),
+                h_w_m2k: h_conv,
+                t_inf_k: t_inf,
+            },
+            ThermalBc::Convection {
+                region_id: Some(5),
+                h_w_m2k: h_conv,
+                t_inf_k: t_inf,
+            },
+            ThermalBc::Convection {
+                region_id: Some(6),
+                h_w_m2k: h_conv,
+                t_inf_k: t_inf,
+            },
         ];
         let prob = ThermalProblem::steady(&mat, bcs);
         let prob = prob.unwrap();
 
         let res_cpu = ThermalSolver::solve(&grid, &prob, None, None, None).unwrap();
         let q_err = (res_cpu.convective_heat_loss_w - q_exact).abs() / q_exact;
-        let tip_err =
-            (res_cpu.min_temp_k - t_tip_exact).abs() / (t_b - t_inf);
+        let tip_err = (res_cpu.min_temp_k - t_tip_exact).abs() / (t_b - t_inf);
         eprintln!(
             "M1-A Pin-Fin (CPU): Q={:.4} W (exact {:.4} W, err {:.2}%), T_tip={:.2} K (exact {:.2} K, err {:.2}%), iters={}, time={:.1} ms",
             res_cpu.convective_heat_loss_w,
@@ -870,8 +1044,16 @@ mod tests {
             res_cpu.iterations,
             res_cpu.solve_time_ms,
         );
-        assert!(q_err < 0.05, "fin heat flux error {:.2}% > 5%", q_err * 100.0);
-        assert!(tip_err < 0.05, "fin tip temp error {:.2}% > 5%", tip_err * 100.0);
+        assert!(
+            q_err < 0.05,
+            "fin heat flux error {:.2}% > 5%",
+            q_err * 100.0
+        );
+        assert!(
+            tip_err < 0.05,
+            "fin tip temp error {:.2}% > 5%",
+            tip_err * 100.0
+        );
 
         // Warm-start re-solve after slight convection tweak (h = 55 W/m^2K)
         let mut prob_warm = prob.clone();
@@ -903,7 +1085,10 @@ mod tests {
                 res_gpu.iterations,
                 res_gpu.solve_time_ms
             );
-            assert!(q_gpu_diff < 1e-4, "GPU vs CPU thermal mismatch {q_gpu_diff}");
+            assert!(
+                q_gpu_diff < 1e-4,
+                "GPU vs CPU thermal mismatch {q_gpu_diff}"
+            );
         }
     }
 
@@ -918,13 +1103,20 @@ mod tests {
         let mat = Material::structural_steel(); // k = 50 W/(m*K)
         let k = mat.thermal_conductivity_w_mk.unwrap();
 
-        let q_exact = 2.0 * std::f64::consts::PI * k * length * (t_in - t_out) / (r_out / r_in).ln();
+        let q_exact =
+            2.0 * std::f64::consts::PI * k * length * (t_in - t_out) / (r_out / r_in).ln();
 
         let cyl = HollowCylinderSdf::new(r_in as f32, r_out as f32, length as f32);
         let grid = BrickGrid::build(&cyl, 0.00125, DomainMode::SolidOnly).unwrap();
         let bcs = vec![
-            ThermalBc::Temperature { region_id: Some(1), temp_k: t_in },
-            ThermalBc::Temperature { region_id: Some(2), temp_k: t_out },
+            ThermalBc::Temperature {
+                region_id: Some(1),
+                temp_k: t_in,
+            },
+            ThermalBc::Temperature {
+                region_id: Some(2),
+                temp_k: t_out,
+            },
         ];
         let prob = ThermalProblem::steady(&mat, bcs).unwrap();
         let res = ThermalSolver::solve(&grid, &prob, None, None, None).unwrap();
@@ -978,8 +1170,16 @@ mod tests {
             res.iterations,
             res.solve_time_ms
         );
-        assert!(t_err < 0.05, "hollow cylinder mid-temp err {:.2}% > 5%", t_err * 100.0);
-        assert!(q_err < 0.05, "hollow cylinder heat flux err {:.2}% > 5%", q_err * 100.0);
+        assert!(
+            t_err < 0.05,
+            "hollow cylinder mid-temp err {:.2}% > 5%",
+            t_err * 100.0
+        );
+        assert!(
+            q_err < 0.05,
+            "hollow cylinder heat flux err {:.2}% > 5%",
+            q_err * 100.0
+        );
     }
 
     #[test]

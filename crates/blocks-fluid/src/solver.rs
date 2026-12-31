@@ -1,12 +1,12 @@
 //! D3Q19 LBM fluid solver (CPU Rayon + `wgpu` Metal/Vulkan/DX12) with exact SDF Bouzidi
 //! curved-wall distances, TRT (`Lambda = 3/16`), Smagorinsky LES, and ConfidenceReport checks.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use blocks_core::{
-    BlocksError, ConfidenceGrade, ConfidenceReport, EstimatedUncertainty, FlagSeverity,
-    GeometryResolutionReport, PhysicsFlag, ReadyForPuzzle, Result,
+    BlocksError, ConfidenceReport, EstimatedUncertainty, PhysicsFlag, Result, check_cancelled,
+    ensure_finite_f32, ensure_finite_scalar, ensure_finite_vec3,
 };
 use blocks_geometry::GeometrySource;
 use blocks_gpu::WgpuBackend;
@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::d3q19::{CX, CY, CZ, OPP, Q, W, eq_shifted};
 use crate::gpu::{LbmGpuParams, LbmGpuState};
-use crate::model::{DomainFace, FluidBc, FluidProblem};
+use crate::model::{DomainFace, FluidProblem, VISCOSITY_RATIO_WARN};
 use crate::streaming::{FluidFrame, compute_momentum_exchange_force};
 
 pub const NODE_SOLID: u32 = 0;
@@ -46,7 +46,51 @@ pub struct FluidResult {
     pub mlups: f64,
     /// Final shifted populations (can be passed back into `solve` for warm-starting!).
     pub populations: Vec<f32>,
+    /// `true` only when the steady-state criterion was met before `max_steps`.
+    pub steady: bool,
+    /// `true` only when the supplied initial populations were actually used.
+    pub warm_start_used: bool,
+    /// `nu_eff / nu_phys`: how much more viscous than the real fluid the simulated one is.
+    pub viscosity_ratio: f64,
+    /// Kinematic viscosity actually simulated [m^2/s].
+    pub effective_kinematic_viscosity_m2_s: f64,
+    /// `U L / nu_phys` for the problem's characteristic scales, when they were supplied.
+    pub physical_reynolds: Option<f64>,
+    /// `U L / nu_eff`: the Reynolds number the returned flow field actually corresponds to.
+    pub effective_reynolds: Option<f64>,
     pub confidence: ConfidenceReport,
+}
+
+/// Lattice speed above which a run is declared diverged (`|u| = c_s`, i.e. lattice Mach 1).
+const LBM_DIVERGED_SPEED: f64 = 0.577_350_269;
+/// Lattice density perturbation at/below which the kernels' `rho.max(0.1)` guard engages.
+const LBM_DIVERGED_DRHO: f32 = -0.9;
+
+/// Divergence check run at every check interval (N-3). The kernels guard their divisions with
+/// `rho.max(0.1)`, which would otherwise let a blown-up run report a bounded "Mach 0" field.
+pub(crate) fn ensure_lbm_stable(
+    macro_lat: &[[f32; 4]],
+    node_type: &[u32],
+    step: usize,
+) -> Result<()> {
+    for (i, m) in macro_lat.iter().enumerate() {
+        if node_type[i] == NODE_SOLID {
+            continue;
+        }
+        if m.iter().any(|v| !v.is_finite()) {
+            return Err(BlocksError::NonFiniteResult(format!(
+                "LBM diverged by step {step}: macroscopic state of voxel {i} is {m:?}"
+            )));
+        }
+        let speed = ((m[0] as f64).powi(2) + (m[1] as f64).powi(2) + (m[2] as f64).powi(2)).sqrt();
+        if speed > LBM_DIVERGED_SPEED || m[3] <= LBM_DIVERGED_DRHO {
+            return Err(BlocksError::SolverFailure(format!(
+                "LBM diverged by step {step}: voxel {i} reached lattice speed {speed:.3} (limit {LBM_DIVERGED_SPEED:.3}) and density perturbation {:.3}; reduce the inlet speed or refine the grid",
+                m[3]
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub struct LbmSolver;
@@ -89,6 +133,8 @@ impl LbmSolver {
         F: FnMut(&FluidFrame),
     {
         let t0 = Instant::now();
+        problem.validate()?;
+        check_cancelled(cancel, "before LBM setup")?;
         let n_bricks = grid.num_bricks();
         let n_vox = grid.total_voxel_slots();
         if n_bricks == 0 {
@@ -97,28 +143,31 @@ impl LbmSolver {
 
         let scales = problem.lattice_scales(grid.voxel_size as f64);
 
-        // Parse periodic flags and open BCs
-        let mut periodic = [false; 3];
-        let mut vel_inlet_face: Option<(DomainFace, [f32; 3])> = None;
-        let mut pres_outlet_face: Option<(DomainFace, f32)> = None;
-        for bc in &problem.bcs {
-            match *bc {
-                FluidBc::Periodic { axis } if axis < 3 => periodic[axis as usize] = true,
-                FluidBc::VelocityInlet { face, velocity_m_s } => {
-                    vel_inlet_face = Some((
-                        face,
-                        [
-                            (velocity_m_s[0] as f64 / scales.u_scale) as f32,
-                            (velocity_m_s[1] as f64 / scales.u_scale) as f32,
-                            (velocity_m_s[2] as f64 / scales.u_scale) as f32,
-                        ],
-                    ));
-                }
-                FluidBc::PressureOutlet { face, pressure_pa } => {
-                    let drho = (3.0 * pressure_pa as f64 / scales.p_scale) as f32;
-                    pres_outlet_face = Some((face, drho));
-                }
-                _ => {}
+        // Resolve periodic axes and open BCs strictly: duplicates and symmetry are errors,
+        // never "last one wins"; the inlet/outlet closures work on any domain face.
+        let open = problem.open_boundaries()?;
+        let periodic = open.periodic;
+        let vel_inlet_face: Option<(DomainFace, [f32; 3])> = open.inlet.map(|(face, v)| {
+            (
+                face,
+                [
+                    (v[0] as f64 / scales.u_scale) as f32,
+                    (v[1] as f64 / scales.u_scale) as f32,
+                    (v[2] as f64 / scales.u_scale) as f32,
+                ],
+            )
+        });
+        let pres_outlet_face: Option<(DomainFace, f32)> = open
+            .outlet
+            .map(|(face, p)| (face, (3.0 * p as f64 / scales.p_scale) as f32));
+        if let Some((_, u)) = vel_inlet_face {
+            let u_in =
+                ((u[0] as f64).powi(2) + (u[1] as f64).powi(2) + (u[2] as f64).powi(2)).sqrt();
+            if u_in.is_nan() || u_in >= 0.3 {
+                return Err(BlocksError::InvalidParameter(format!(
+                    "inlet lattice speed {u_in:.3} (Mach {:.2}) is outside the weakly-compressible LBM range; raise tau_plus/viscosity or coarsen the time step",
+                    u_in * 3.0f64.sqrt()
+                )));
             }
         }
 
@@ -177,12 +226,16 @@ impl LbmSolver {
 
         // Initialize shifted populations: warm-start if provided, else free-stream equilibrium
         // matching `inlet_u` (eliminates stagnant start-up transient in external/duct flows!).
-        let mut f_src = match initial_populations {
-            Some(init) if init.len() == Q * n_vox => init.to_vec(),
-            _ => {
+        let usable_init = initial_populations
+            .filter(|init| init.len() == Q * n_vox && init.iter().all(|v| v.is_finite()));
+        let warm_start_used = usable_init.is_some();
+        let mut f_src = match usable_init {
+            Some(init) => init.to_vec(),
+            None => {
                 let mut f = vec![0.0f32; Q * n_vox];
                 if vel_inlet_face.is_some() {
-                    let eq_init: [f32; Q] = std::array::from_fn(|q| eq_shifted(q, outlet_drho, inlet_u));
+                    let eq_init: [f32; Q] =
+                        std::array::from_fn(|q| eq_shifted(q, outlet_drho, inlet_u));
                     for q in 0..Q {
                         let plane = &mut f[q * n_vox..(q + 1) * n_vox];
                         let val = eq_init[q];
@@ -221,7 +274,10 @@ impl LbmSolver {
             brick_nx: grid.brick_dims[0],
             brick_ny: grid.brick_dims[1],
             brick_nz: grid.brick_dims[2],
-            _pad: 0,
+            open_faces: crate::gpu::pack_open_faces(
+                vel_inlet_face.map_or(DomainFace::XMin, |(f, _)| f),
+                pres_outlet_face.map_or(DomainFace::XMax, |(f, _)| f),
+            ),
         };
 
         let max_steps = problem.config.max_steps;
@@ -231,24 +287,16 @@ impl LbmSolver {
         let mut converged = false;
 
         let (macro_lat, final_pops) = if let Some(wgpu_be) = gpu {
-            let mut state = LbmGpuState::new(
-                wgpu_be,
-                grid,
-                &adj,
-                &node_type,
-                &wall_q,
-                &f_src,
-                gpu_params,
-            );
+            let mut state =
+                LbmGpuState::new(wgpu_be, grid, &adj, &node_type, &wall_q, &f_src, gpu_params)?;
             let mut latest_macro = Vec::new();
             while steps_done < max_steps {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    break;
-                }
+                check_cancelled(cancel, "LBM time stepping")?;
                 let batch = check_every.min(max_steps - steps_done);
-                state.step_batch(batch);
+                state.step_batch(batch)?;
                 steps_done += batch;
                 latest_macro = state.readback_macro()?;
+                ensure_lbm_stable(&latest_macro, &node_type, steps_done)?;
                 let rms_u = rms_velocity(&latest_macro, &node_type);
                 let max_u_now = max_velocity_lat(&latest_macro, &node_type) * scales.u_scale;
                 let is_steady = steps_done > check_every
@@ -274,9 +322,7 @@ impl LbmSolver {
             let mut f_dst = vec![0.0f32; Q * n_vox];
             let mut macro_buf = vec![[0.0f32; 4]; n_vox];
             while steps_done < max_steps {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    break;
-                }
+                check_cancelled(cancel, "LBM time stepping")?;
                 let batch = check_every.min(max_steps - steps_done);
                 for _ in 0..batch {
                     cpu_lbm_step(
@@ -293,6 +339,7 @@ impl LbmSolver {
                     std::mem::swap(&mut f_src, &mut f_dst);
                 }
                 steps_done += batch;
+                ensure_lbm_stable(&macro_buf, &node_type, steps_done)?;
                 let rms_u = rms_velocity(&macro_buf, &node_type);
                 let max_u_now = max_velocity_lat(&macro_buf, &node_type) * scales.u_scale;
                 let is_steady = steps_done > check_every
@@ -315,6 +362,10 @@ impl LbmSolver {
             (macro_buf, f_src)
         };
 
+        // A cancel that arrives during the last batch must not be returned as a result.
+        check_cancelled(cancel, "LBM time stepping")?;
+        ensure_finite_f32("LBM populations", &final_pops)?;
+
         // Compute exact hydrodynamic force via Momentum Exchange Method over Bouzidi wall links!
         let drag_force_n = compute_momentum_exchange_force(
             grid,
@@ -325,6 +376,9 @@ impl LbmSolver {
             &scales,
             problem.density_kg_m3,
         );
+        for (axis, f) in drag_force_n.iter().enumerate() {
+            ensure_finite_scalar(&format!("hydrodynamic force component {axis}"), *f)?;
+        }
 
         // Convert macroscopic fields to physical SI units + check Mach number & stability!
         let mut velocity_m_s = vec![[0.0f32; 3]; n_vox];
@@ -347,66 +401,82 @@ impl LbmSolver {
             ];
             pressure_pa[i] = ((drho as f64 / 3.0) * scales.p_scale) as f32;
         }
+        ensure_finite_vec3("fluid velocity field", &velocity_m_s)?;
+        ensure_finite_f32("fluid pressure field", &pressure_pa)?;
 
-        let max_velocity_m_s = max_u_lat * scales.u_scale;
-        let max_mach = max_u_lat * 3.0f64.sqrt(); // Ma = |u_lat| / c_s = sqrt(3) * |u_lat|
+        let max_velocity_m_s = ensure_finite_scalar("max velocity", max_u_lat * scales.u_scale)?;
+        // Ma = |u_lat| / c_s = sqrt(3) * |u_lat|
+        let max_mach = ensure_finite_scalar("max Mach number", max_u_lat * 3.0f64.sqrt())?;
         let elapsed_s = t0.elapsed().as_secs_f64();
         let mlups = (fluid_count as f64 * steps_done as f64) / (elapsed_s * 1e6).max(1e-9);
 
+        let viscosity_ratio = ensure_finite_scalar("viscosity ratio", problem.viscosity_ratio())?;
+        let reynolds = |nu: f64| -> Option<f64> {
+            match (
+                problem.characteristic_velocity_m_s,
+                problem.characteristic_length_m,
+            ) {
+                (Some(u), Some(l)) if u.is_finite() && l.is_finite() && l > 0.0 => {
+                    Some(u.abs() * l / nu)
+                }
+                _ => None,
+            }
+        };
+        let physical_reynolds = reynolds(problem.physical_kinematic_viscosity_m2_s);
+        let effective_reynolds = reynolds(problem.kinematic_viscosity_m2_s);
+
         let mut flags = Vec::new();
-        if max_mach > 0.25 {
-            flags.push(PhysicsFlag {
-                code: "high_mach".into(),
-                severity: FlagSeverity::Warning,
-                message: format!(
+        if max_mach > 0.35 {
+            flags.push(PhysicsFlag::error(
+                "high_mach",
+                format!(
+                    "Peak lattice Mach number {max_mach:.3} exceeds 0.35; compressibility error dominates (escalate to a compressible / finer solver)."
+                ),
+            ));
+        } else if max_mach > 0.25 {
+            flags.push(PhysicsFlag::warning(
+                "high_mach",
+                format!(
                     "Peak lattice Mach number {max_mach:.3} exceeds weakly-compressible 0.25 limit."
                 ),
-            });
+            ));
         }
         if !converged {
-            flags.push(PhysicsFlag {
-                code: "lbm_not_steady".into(),
-                severity: FlagSeverity::Info,
-                message: format!(
-                    "Reached max_steps={max_steps} before steady tolerance {:.1e}.",
+            flags.push(PhysicsFlag::warning(
+                "lbm_not_steady",
+                format!(
+                    "Stopped after {steps_done} of max_steps={max_steps} steps before meeting the steady tolerance {:.1e}; forces, pressure drop and any dependent heat transfer are still changing.",
                     problem.config.steady_tolerance
                 ),
-            });
+            ));
         }
-        let grade = if max_mach <= 0.25 && converged {
-            ConfidenceGrade::BallparkReliable
-        } else if max_mach <= 0.35 {
-            ConfidenceGrade::DirectionalOnly
-        } else {
-            ConfidenceGrade::LowConfidenceEscalate
-        };
+        if viscosity_ratio > VISCOSITY_RATIO_WARN || viscosity_ratio < 1.0 / VISCOSITY_RATIO_WARN {
+            let re_txt = match (physical_reynolds, effective_reynolds) {
+                (Some(rp), Some(re)) => {
+                    format!(" Reynolds number simulated: {re:.3e} instead of {rp:.3e}.")
+                }
+                _ => String::new(),
+            };
+            flags.push(PhysicsFlag::warning(
+                "artificial_viscosity",
+                format!(
+                    "The flow was simulated with a viscosity {viscosity_ratio:.2}x the fluid's ({:.3e} instead of {:.3e} m^2/s) to keep the coarse lattice stable.{re_txt} Viscous pressure drop and drag scale with this ratio in laminar flow.",
+                    problem.kinematic_viscosity_m2_s, problem.physical_kinematic_viscosity_m2_s
+                ),
+            ));
+        }
 
-        let confidence = ConfidenceReport {
-            overall_grade: grade,
-            estimated_uncertainty: EstimatedUncertainty {
-                primary_field_pct: None,
-                peak_gradient_pct: None,
-                method: "lbm_steady_residual".into(),
-            },
-            geometry_resolution: GeometryResolutionReport {
-                voxel_size_m: grid.voxel_size,
-                active_bricks: n_bricks,
-                active_voxels: fluid_count,
-                cut_voxels: grid.stats.cut_boundary_voxels,
-                min_wall_voxels: None,
-                underresolved_regions: Vec::new(),
-            },
-            physics_flags: flags,
-            omitted_physics: Vec::new(),
-            ready_for_puzzle: ReadyForPuzzle {
-                recommended: max_mach > 0.25,
-                reason: if max_mach > 0.25 {
-                    "Mach > 0.25 — escalate to Puzzle OpenFOAM/Code_Saturne for compressible/high-Re verification.".into()
-                } else {
-                    "Incompressible LBM flow within Blocks inline envelope.".into()
-                },
-            },
-        };
+        let confidence = ConfidenceReport::from_evidence(
+            // No discretisation-error estimate is computed for LBM flow.
+            EstimatedUncertainty::not_estimated(),
+            grid.resolution_report(fluid_count),
+            flags,
+            vec![
+                "compressibility".into(),
+                "resolved_turbulence".into(),
+                "buoyancy".into(),
+            ],
+        );
 
         Ok(FluidResult {
             velocity_m_s,
@@ -419,9 +489,45 @@ impl LbmSolver {
             solve_time_ms: elapsed_s * 1e3,
             mlups,
             populations: final_pops,
+            steady: converged,
+            warm_start_used,
+            viscosity_ratio,
+            effective_kinematic_viscosity_m2_s: problem.kinematic_viscosity_m2_s,
+            physical_reynolds,
+            effective_reynolds,
             confidence,
         })
     }
+}
+
+/// Axis and outward-normal sign of an open face from its `DomainFace::code()`.
+#[inline]
+fn open_face_axis(code: u32) -> (usize, i32) {
+    (
+        (code / 2).min(2) as usize,
+        if code.is_multiple_of(2) { -1 } else { 1 },
+    )
+}
+
+/// Sums of the shifted populations tangential to a face (`c . n == 0`) and of those leaving the
+/// domain through it (`c . n_outward > 0`).
+#[inline]
+fn face_population_sums(f: &[f32; Q], axis: usize, outward: i32) -> (f32, f32) {
+    let c = match axis {
+        0 => &CX,
+        1 => &CY,
+        _ => &CZ,
+    };
+    let (mut tangential, mut leaving) = (0.0f32, 0.0f32);
+    for q in 0..Q {
+        let cn = c[q] * outward;
+        if cn == 0 {
+            tangential += f[q];
+        } else if cn > 0 {
+            leaving += f[q];
+        }
+    }
+    (tangential, leaving)
 }
 
 fn on_domain_face(
@@ -552,14 +658,7 @@ fn compute_bouzidi_wall_q(
                     let p0 = grid.voxel_center(b, lx, ly, lz);
                     for q in 1..Q {
                         if let Some(nb) = neighbor_voxel_cpu(
-                            adj,
-                            b,
-                            lx as i32,
-                            ly as i32,
-                            lz as i32,
-                            CX[q],
-                            CY[q],
-                            CZ[q],
+                            adj, b, lx as i32, ly as i32, lz as i32, CX[q], CY[q], CZ[q],
                         ) && node_type[nb] == NODE_SOLID
                         {
                             let p1 = [
@@ -650,14 +749,14 @@ fn cpu_lbm_step(
                     if qw > 0.0 {
                         let f_self_wall = f_src[opp_q * n_vox + gi];
                         if qw < 0.5 {
-                            let f_back = match neighbor_voxel_cpu(
-                                adj, bid, lx, ly, lz, CX[q], CY[q], CZ[q],
-                            ) {
-                                Some(nb) if node_type[nb] != NODE_SOLID => {
-                                    f_src[opp_q * n_vox + nb]
-                                }
-                                _ => f_self_wall,
-                            };
+                            let f_back =
+                                match neighbor_voxel_cpu(adj, bid, lx, ly, lz, CX[q], CY[q], CZ[q])
+                                {
+                                    Some(nb) if node_type[nb] != NODE_SOLID => {
+                                        f_src[opp_q * n_vox + nb]
+                                    }
+                                    _ => f_self_wall,
+                                };
                             f[q] = 2.0 * qw * f_self_wall + (1.0 - 2.0 * qw) * f_back;
                         } else {
                             let f_self_opp = f_src[q * n_vox + gi];
@@ -694,9 +793,12 @@ fn cpu_lbm_step(
                     ux = params.inlet_ux;
                     uy = params.inlet_uy;
                     uz = params.inlet_uz;
-                    let sum_0 = f[0] + f[3] + f[4] + f[5] + f[6] + f[15] + f[16] + f[17] + f[18];
-                    let sum_m = f[2] + f[8] + f[10] + f[12] + f[14];
-                    drho = (sum_0 + 2.0 * sum_m + ux) / (1.0 - ux).max(0.1);
+                    // Density from the populations tangential to the face plus those leaving
+                    // through it; `u_in` is the speed along the inward normal.
+                    let (axis, outward) = open_face_axis(params.open_faces & 0xFF);
+                    let (sum_0, sum_leaving) = face_population_sums(&f, axis, outward);
+                    let u_in = -(outward as f32) * [ux, uy, uz][axis];
+                    drho = (sum_0 + 2.0 * sum_leaving + u_in) / (1.0 - u_in).max(0.1);
                     rho = (1.0 + drho).max(0.1);
                     for q in 0..Q {
                         f[q] = eq_shifted(q, drho, [ux, uy, uz]);
@@ -704,9 +806,16 @@ fn cpu_lbm_step(
                 } else if nt == NODE_PRES_OUTLET {
                     drho = params.outlet_drho;
                     rho = (1.0 + drho).max(0.1);
-                    let sum_0 = f[0] + f[3] + f[4] + f[5] + f[6] + f[15] + f[16] + f[17] + f[18];
-                    let sum_p = f[1] + f[7] + f[9] + f[11] + f[13];
-                    ux = (sum_0 + 2.0 * sum_p - drho) / rho;
+                    // Outflow speed along the outward normal from the same two sums; the
+                    // tangential components keep their streamed values.
+                    let (axis, outward) = open_face_axis((params.open_faces >> 8) & 0xFF);
+                    let (sum_0, sum_leaving) = face_population_sums(&f, axis, outward);
+                    let u_out = (sum_0 + 2.0 * sum_leaving - drho) / rho;
+                    match axis {
+                        0 => ux = outward as f32 * u_out,
+                        1 => uy = outward as f32 * u_out,
+                        _ => uz = outward as f32 * u_out,
+                    }
                     for q in 0..Q {
                         f[q] = eq_shifted(q, drho, [ux, uy, uz]);
                     }
@@ -832,7 +941,7 @@ fn rms_velocity(macro_lat: &[[f32; 4]], node_type: &[u32]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::LbmConfig;
+    use crate::model::{FluidBc, LbmConfig};
     use blocks_core::{Aabb, FeatureRegion, Material};
     use blocks_geometry::{GeometrySource, IntervalClass};
     use blocks_gpu::ComputeBackend;
@@ -923,7 +1032,11 @@ mod tests {
         // Run on GPU (Apple Silicon Metal via wgpu) if available, and also cross-check CPU parity!
         let gpu = WgpuBackend::new().ok();
         let res = LbmSolver::solve(&grid, &pipe, &prob, None, gpu.as_ref()).unwrap();
-        assert!(res.max_mach < 0.15, "expected low Mach < 0.15, got {}", res.max_mach);
+        assert!(
+            res.max_mach < 0.15,
+            "expected low Mach < 0.15, got {}",
+            res.max_mach
+        );
 
         let u_max_err = (res.max_velocity_m_s - u_max_exact).abs() / u_max_exact;
 

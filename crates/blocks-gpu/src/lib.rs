@@ -12,7 +12,9 @@ use blocks_grid::BrickGrid;
 
 pub use cholesky::DenseCholesky;
 pub use cpu::CpuBackend;
-pub use wgpu_backend::WgpuBackend;
+pub use wgpu_backend::{
+    GPU_READBACK_TIMEOUT, GpuBufferPlan, GpuLimits, WgpuBackend, is_software_adapter,
+};
 
 /// Backend-agnostic compute primitives proved in M0 and consumed by Track A (GMG) & Track B (LBM).
 pub trait ComputeBackend: Send + Sync {

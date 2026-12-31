@@ -1,0 +1,318 @@
+{
+  "$defs": {
+    "SprintBcSpec": {
+      "additionalProperties": false,
+      "description": "One Sprint boundary condition. `kind` is optional at the serde level only so that a missing\nkind can be reported with the boundary condition's id instead of a bare \"missing field\"\nparse error; [`interpret_sprint_manifest`] rejects it.",
+      "properties": {
+        "displacement_mm": {
+          "default": null,
+          "description": "Prescribed displacement vector in mm (kind `displacement`).",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "force_n": {
+          "default": null,
+          "description": "Total force vector in N (kinds `force_load`, `force`, `bearing_load`).",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "default": null,
+          "description": "One of the kinds listed by `GET /v1/capabilities` under `sprint_manifest.bc_kinds`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pressure_mpa": {
+          "default": null,
+          "description": "Pressure in MPa, positive pushing into the face (kind `pressure`).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "targets": {
+          "default": [],
+          "description": "Sprint `EntityRef`s of the target faces; each must be a value of\n`mesh.face_id_to_entity_ref`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "SprintFaceAnchor": {
+      "additionalProperties": false,
+      "description": "Geometric signature of one face, in the manifest's length unit. Blocks does not interpret\nit beyond checking that it is finite: it is returned unchanged with every hotspot on that\nface, so the client can find the face again after its model was regenerated.",
+      "properties": {
+        "area": {
+          "description": "Face area in `units.length` squared.",
+          "format": "double",
+          "type": "number"
+        },
+        "centroid": {
+          "description": "Face centroid in `units.length`.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "normal": {
+          "description": "Area-weighted mean outward normal (need not be unit length).",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "centroid",
+        "area",
+        "normal"
+      ],
+      "type": "object"
+    },
+    "SprintMaterialSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "E_mpa": {
+          "description": "Young's modulus in MPa.",
+          "format": "double",
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nu": {
+          "description": "Poisson's ratio (dimensionless).",
+          "format": "double",
+          "type": "number"
+        },
+        "rho_kg_m3": {
+          "description": "Density in kg/m^3.",
+          "format": "double",
+          "type": "number"
+        },
+        "yield_mpa": {
+          "default": null,
+          "description": "Yield strength in MPa; without it no safety factor is reported.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "E_mpa",
+        "nu",
+        "rho_kg_m3"
+      ],
+      "type": "object"
+    },
+    "SprintMeshPayload": {
+      "additionalProperties": false,
+      "description": "Face-tagged triangle stream sent from Sprint to Blocks.",
+      "properties": {
+        "face_id_to_entity_ref": {
+          "additionalProperties": false,
+          "description": "Maps `face_pick_id` -> persistent Sprint `EntityRef` (e.g. `1 -> \"b1:F09\"`).",
+          "patternProperties": {
+            "^\\d+$": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "face_pick_ids": {
+          "description": "Per-triangle `face_pick_id` (`0` = untagged; any other value must be a key of\n`face_id_to_entity_ref`).",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "indices": {
+          "items": {
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "vertices": {
+          "description": "Vertex positions, in mm when `vertices_in_mm` is true and in m otherwise.",
+          "items": {
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "vertices_in_mm": {
+          "default": true,
+          "description": "Must agree with the manifest's `units.length` (`true` <-> `\"mm\"`, `false` <-> `\"m\"`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "vertices",
+        "indices",
+        "face_pick_ids",
+        "face_id_to_entity_ref"
+      ],
+      "type": "object"
+    },
+    "SprintTagManifest": {
+      "additionalProperties": false,
+      "description": "Sprint's `EntityRef`-anchored semantic tag manifest. `schema_version` is mandatory and must\nbe [`SPRINT_MANIFEST_SCHEMA_VERSION`].",
+      "properties": {
+        "anchors": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SprintFaceAnchor"
+          },
+          "description": "Optional `EntityRef` -> face signature, echoed with hotspots.",
+          "type": "object"
+        },
+        "boundary_conditions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SprintBcSpec"
+          },
+          "type": "array"
+        },
+        "materials": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SprintMaterialSpec"
+          },
+          "default": {},
+          "description": "Body id -> material. Exactly one distinct material is supported.",
+          "type": "object"
+        },
+        "schema_version": {
+          "type": "string"
+        },
+        "units": {
+          "$ref": "#/$defs/SprintUnits"
+        }
+      },
+      "required": [
+        "schema_version",
+        "units"
+      ],
+      "type": "object"
+    },
+    "SprintUnits": {
+      "additionalProperties": false,
+      "description": "Units of the manifest. All three are mandatory. `force` must be `\"N\"` and `stress` `\"MPa\"`;\n`length` is `\"mm\"` or `\"m\"` and governs the mesh vertices and the face anchors (the\nboundary-condition fields carry their unit in their name and are unaffected).",
+      "properties": {
+        "force": {
+          "type": "string"
+        },
+        "length": {
+          "type": "string"
+        },
+        "stress": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "length",
+        "force",
+        "stress"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://blocks.invalid/schemas/v3/sprint-verify-request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of `POST /v1/sprint/verify` (and params of the `sprint_verify` RPC method).",
+  "properties": {
+    "client_job_id": {
+      "default": null,
+      "description": "1-64 characters of `[A-Za-z0-9_-]`. The solve is registered under this id for as long\nas the call is open, so `POST /v1/jobs/{client_job_id}/cancel` on another connection\ncancels it. An id that is already in use is refused with 409 `job_id_conflict`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "manifest": {
+      "$ref": "#/$defs/SprintTagManifest"
+    },
+    "mesh": {
+      "$ref": "#/$defs/SprintMeshPayload"
+    },
+    "name": {
+      "default": "sprint_part",
+      "description": "Model name used in logs and the study name (default `sprint_part`).",
+      "type": "string"
+    },
+    "publish_shm": {
+      "default": null,
+      "description": "Deprecated and ignored: the shared-memory data plane was removed.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "voxel_size_m": {
+      "default": null,
+      "description": "Voxel size in metres; omitted = chosen from the default voxel budget.",
+      "format": "float",
+      "type": [
+        "number",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "mesh",
+    "manifest"
+  ],
+  "title": "SprintVerifyRequest",
+  "type": "object",
+  "x-blocks-api-version": 3
+}

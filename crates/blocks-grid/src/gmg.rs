@@ -117,8 +117,8 @@ mod tests {
         let grid = BrickGrid::build(&sphere, 0.0025, DomainMode::SolidOnly).unwrap();
         let vol_err = (grid.total_solid_volume() - sphere.analytical_volume()).abs()
             / sphere.analytical_volume();
-        let area_err = (grid.total_surface_area() - sphere.analytical_area()).abs()
-            / sphere.analytical_area();
+        let area_err =
+            (grid.total_surface_area() - sphere.analytical_area()).abs() / sphere.analytical_area();
         assert!(vol_err < 0.01, "volume err {:.3}%", vol_err * 100.0);
         assert!(area_err < 0.01, "area err {:.3}%", area_err * 100.0);
         assert!(grid.stats.bricks_culled_by_interval > 0);
@@ -143,16 +143,35 @@ mod tests {
         let coarse = BrickGrid::build(&box_mesh, 0.0025, DomainMode::SolidOnly).unwrap();
         let coarse_vol_err = (coarse.total_solid_volume() - expected_v).abs() / expected_v;
         let coarse_area_err = (coarse.total_surface_area() - expected_a).abs() / expected_a;
-        assert!(coarse_vol_err < 0.02, "coarse vol err {:.3}%", coarse_vol_err * 100.0);
-        assert!(coarse_area_err < 0.03, "coarse area err {:.3}%", coarse_area_err * 100.0);
+        assert!(
+            coarse_vol_err < 0.02,
+            "coarse vol err {:.3}%",
+            coarse_vol_err * 100.0
+        );
+        assert!(
+            coarse_area_err < 0.03,
+            "coarse area err {:.3}%",
+            coarse_area_err * 100.0
+        );
 
         // Refined h = 1.25 mm (16 voxels across thickness): O(h^2) convergence drops both < 1%!
         let fine = BrickGrid::build(&box_mesh, 0.00125, DomainMode::SolidOnly).unwrap();
         let fine_vol_err = (fine.total_solid_volume() - expected_v).abs() / expected_v;
         let fine_area_err = (fine.total_surface_area() - expected_a).abs() / expected_a;
-        assert!(fine_vol_err < 0.01, "fine mesh vol err {:.3}%", fine_vol_err * 100.0);
-        assert!(fine_area_err < 0.01, "fine mesh area err {:.3}%", fine_area_err * 100.0);
-        assert!(fine_vol_err < coarse_vol_err * 0.4, "expected O(h^2) convergence");
+        assert!(
+            fine_vol_err < 0.01,
+            "fine mesh vol err {:.3}%",
+            fine_vol_err * 100.0
+        );
+        assert!(
+            fine_area_err < 0.01,
+            "fine mesh area err {:.3}%",
+            fine_area_err * 100.0
+        );
+        assert!(
+            fine_vol_err < coarse_vol_err * 0.4,
+            "expected O(h^2) convergence"
+        );
 
         // Verify Sprint EntityRef face tags preserve individual face areas!
         let z_min_area = fine.region_surface_area(1); // 0.06 * 0.04 = 0.0024 m^2
@@ -169,5 +188,63 @@ mod tests {
         assert!(grid.total_solid_volume() > 0.0);
         assert!(grid.total_surface_area() > 0.0);
         assert!(grid.stats.cut_boundary_voxels > 0);
+    }
+
+    #[test]
+    fn wall_thickness_is_stored_at_build_and_flags_only_sub_two_voxel_walls() {
+        use blocks_geometry::BoxSdf;
+        // 40 x 40 x 1 mm plate.
+        let plate = BoxSdf::new([0.0, 0.0, 0.0], [0.04, 0.04, 0.001]);
+
+        // h = 1 mm: the plate is ONE voxel thick => under-resolved, and the owning faces are named.
+        let coarse = BrickGrid::build(&plate, 0.001, DomainMode::SolidOnly).unwrap();
+        let w = coarse
+            .stats
+            .min_wall_voxels
+            .expect("wall estimate stored at build");
+        assert!((w - 1.0).abs() < 0.15, "expected ~1 voxel, got {w}");
+        let rep = coarse.resolution_report(0);
+        assert_eq!(rep.min_wall_voxels, Some(w));
+        assert!(rep.thin_wall_underresolved());
+        assert!(
+            rep.underresolved_regions
+                .iter()
+                .any(|r| r == "z_min" || r == "z_max"),
+            "thin regions: {:?}",
+            rep.underresolved_regions
+        );
+
+        // h = 0.5 mm: exactly two voxels => resolved, must NOT be flagged by round-off.
+        let two = BrickGrid::build(&plate, 0.0005, DomainMode::SolidOnly).unwrap();
+        let w2 = two.stats.min_wall_voxels.unwrap();
+        assert!((w2 - 2.0).abs() < 0.05, "expected ~2 voxels, got {w2}");
+        assert!(!two.resolution_report(0).thin_wall_underresolved());
+        assert!(two.resolution_report(0).underresolved_regions.is_empty());
+
+        // h = 0.25 mm: four voxels.
+        let four = BrickGrid::build(&plate, 0.00025, DomainMode::SolidOnly).unwrap();
+        let w4 = four.stats.min_wall_voxels.unwrap();
+        assert!((w4 - 4.0).abs() < 0.1, "expected ~4 voxels, got {w4}");
+    }
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use crate::{BRICK_VOL, BrickGrid, DomainMode};
+    use blocks_geometry::BoxSdf;
+
+    #[test]
+    fn voxel_index_at_finds_containing_voxel_and_rejects_points_outside_the_grid() {
+        let sdf = BoxSdf::new([0.0, 0.0, 0.0], [0.02, 0.02, 0.02]);
+        let g = BrickGrid::build(&sdf, 0.002, DomainMode::SolidOnly).unwrap();
+        let i = g.voxel_index_at([0.011, 0.011, 0.011]).unwrap();
+        assert!(i < g.total_voxel_slots());
+        assert!(g.vol_frac[i] >= 1.0, "centre of the box is interior solid");
+        assert!(g.phi[i] < 0.0);
+        assert_eq!(g.voxel_index_at([-1.0, 0.0, 0.0]), None);
+        assert_eq!(g.voxel_index_at([1.0, 0.011, 0.011]), None);
+        assert_eq!(g.voxel_index_at([f32::NAN, 0.0, 0.0]), None);
+        // 22 bytes of field data per slot plus the per-brick tables.
+        assert!(g.heap_bytes() >= g.num_bricks() * BRICK_VOL * 22);
     }
 }

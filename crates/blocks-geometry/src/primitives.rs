@@ -125,12 +125,36 @@ impl BoxSdf {
             min,
             max,
             regions: vec![
-                FeatureRegion { id: 1, name: "x_min".into(), entity_ref: Some("b1:F01".into()) },
-                FeatureRegion { id: 2, name: "x_max".into(), entity_ref: Some("b1:F02".into()) },
-                FeatureRegion { id: 3, name: "y_min".into(), entity_ref: Some("b1:F03".into()) },
-                FeatureRegion { id: 4, name: "y_max".into(), entity_ref: Some("b1:F04".into()) },
-                FeatureRegion { id: 5, name: "z_min".into(), entity_ref: Some("b1:F05".into()) },
-                FeatureRegion { id: 6, name: "z_max".into(), entity_ref: Some("b1:F06".into()) },
+                FeatureRegion {
+                    id: 1,
+                    name: "x_min".into(),
+                    entity_ref: Some("b1:F01".into()),
+                },
+                FeatureRegion {
+                    id: 2,
+                    name: "x_max".into(),
+                    entity_ref: Some("b1:F02".into()),
+                },
+                FeatureRegion {
+                    id: 3,
+                    name: "y_min".into(),
+                    entity_ref: Some("b1:F03".into()),
+                },
+                FeatureRegion {
+                    id: 4,
+                    name: "y_max".into(),
+                    entity_ref: Some("b1:F04".into()),
+                },
+                FeatureRegion {
+                    id: 5,
+                    name: "z_min".into(),
+                    entity_ref: Some("b1:F05".into()),
+                },
+                FeatureRegion {
+                    id: 6,
+                    name: "z_max".into(),
+                    entity_ref: Some("b1:F06".into()),
+                },
             ],
         }
     }
@@ -257,9 +281,21 @@ impl CylinderSdf {
             z_min,
             z_max,
             regions: vec![
-                FeatureRegion { id: 1, name: "cyl_wall".into(), entity_ref: None },
-                FeatureRegion { id: 2, name: "z_min".into(), entity_ref: None },
-                FeatureRegion { id: 3, name: "z_max".into(), entity_ref: None },
+                FeatureRegion {
+                    id: 1,
+                    name: "cyl_wall".into(),
+                    entity_ref: None,
+                },
+                FeatureRegion {
+                    id: 2,
+                    name: "z_min".into(),
+                    entity_ref: None,
+                },
+                FeatureRegion {
+                    id: 3,
+                    name: "z_max".into(),
+                    entity_ref: None,
+                },
             ],
         }
     }
@@ -349,8 +385,8 @@ impl GeometrySource for CylinderSdf {
         out_tags: &mut [u16],
     ) {
         for (i, &p) in points.iter().enumerate() {
-            let r = ((p[0] - self.center_xy[0]).powi(2) + (p[1] - self.center_xy[1]).powi(2))
-                .sqrt();
+            let r =
+                ((p[0] - self.center_xy[0]).powi(2) + (p[1] - self.center_xy[1]).powi(2)).sqrt();
             let d_wall = (r - self.radius).abs();
             let d_z0 = (p[2] - self.z_min).abs();
             let d_z1 = (p[2] - self.z_max).abs();
@@ -375,7 +411,11 @@ pub struct GyroidBoxSdf {
 impl GeometrySource for GyroidBoxSdf {
     fn bounds(&self) -> Aabb {
         Aabb::new(
-            [-self.half_extent[0], -self.half_extent[1], -self.half_extent[2]],
+            [
+                -self.half_extent[0],
+                -self.half_extent[1],
+                -self.half_extent[2],
+            ],
             self.half_extent,
         )
     }

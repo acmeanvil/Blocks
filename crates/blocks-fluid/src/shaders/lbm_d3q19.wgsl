@@ -26,7 +26,7 @@ struct LbmParams {
     brick_nx: u32,
     brick_ny: u32,
     brick_nz: u32,
-    _pad: u32,
+    open_faces: u32, // inlet face code in bits 0..8, outlet in bits 8..16 (2 * axis + is_max)
 }
 
 @group(0) @binding(0) var<uniform> params: LbmParams;
@@ -71,6 +71,32 @@ fn neighbor_voxel(bid: u32, lx: i32, ly: i32, lz: i32, ox: i32, oy: i32, oz: i32
         return EMPTY_BRICK;
     }
     return nb * BRICK_VOL + local_idx(u32(nx), u32(ny), u32(nz));
+}
+
+// Outward-normal sign of an open face from its code (`2 * axis + is_max`).
+fn face_outward(code: u32) -> i32 {
+    if ((code & 1u) == 0u) {
+        return -1;
+    }
+    return 1;
+}
+
+// x: sum of the populations tangential to the face (c . n == 0);
+// y: sum of the populations leaving the domain through it (c . n_outward > 0).
+fn face_sums(f: ptr<function, array<f32, 19>>, axis: u32, outward: i32) -> vec2<f32> {
+    var tangential: f32 = 0.0;
+    var leaving: f32 = 0.0;
+    for (var q: u32 = 0u; q < Q; q = q + 1u) {
+        var c = CX[q];
+        if (axis == 1u) { c = CY[q]; } else if (axis == 2u) { c = CZ[q]; }
+        let cn = c * outward;
+        if (cn == 0) {
+            tangential += (*f)[q];
+        } else if (cn > 0) {
+            leaving += (*f)[q];
+        }
+    }
+    return vec2<f32>(tangential, leaving);
 }
 
 fn eq_shifted(q: u32, drho: f32, ux: f32, uy: f32, uz: f32) -> f32 {
@@ -158,15 +184,20 @@ fn lbm_step_pull(
         var uy = (my + 0.5 * params.force_y) / rho;
         var uz = (mz + 0.5 * params.force_z) / rho;
 
-        // Open BCs: Exact shifted Zou-He mass/momentum conservation on XMin inlet & XMax outlet!
+        // Open BCs: shifted Zou-He mass/momentum closure on any domain face. `face_sums` returns
+        // the populations tangential to the face (x) and those leaving through it (y).
         if (nt == NODE_VEL_INLET) {
             ux = params.inlet_ux;
             uy = params.inlet_uy;
             uz = params.inlet_uz;
-            // Tangential (cx == 0) + known interior-incoming (cx == -1) populations
-            let sum_0 = f[0] + f[3] + f[4] + f[5] + f[6] + f[15] + f[16] + f[17] + f[18];
-            let sum_m = f[2] + f[8] + f[10] + f[12] + f[14];
-            drho = (sum_0 + 2.0 * sum_m + ux) / max(1.0 - ux, 0.1);
+            let code = params.open_faces & 0xFFu;
+            let axis = min(code / 2u, 2u);
+            let outward = face_outward(code);
+            let sums = face_sums(&f, axis, outward);
+            var u_axis = ux;
+            if (axis == 1u) { u_axis = uy; } else if (axis == 2u) { u_axis = uz; }
+            let u_in = -f32(outward) * u_axis;
+            drho = (sums.x + 2.0 * sums.y + u_in) / max(1.0 - u_in, 0.1);
             rho = max(1.0 + drho, 0.1);
             for (var q: u32 = 0u; q < Q; q = q + 1u) {
                 f[q] = eq_shifted(q, drho, ux, uy, uz);
@@ -174,9 +205,12 @@ fn lbm_step_pull(
         } else if (nt == NODE_PRES_OUTLET) {
             drho = params.outlet_drho;
             rho = max(1.0 + drho, 0.1);
-            let sum_0 = f[0] + f[3] + f[4] + f[5] + f[6] + f[15] + f[16] + f[17] + f[18];
-            let sum_p = f[1] + f[7] + f[9] + f[11] + f[13];
-            ux = (sum_0 + 2.0 * sum_p - drho) / rho;
+            let code = (params.open_faces >> 8u) & 0xFFu;
+            let axis = min(code / 2u, 2u);
+            let outward = face_outward(code);
+            let sums = face_sums(&f, axis, outward);
+            let u_out = f32(outward) * (sums.x + 2.0 * sums.y - drho) / rho;
+            if (axis == 0u) { ux = u_out; } else if (axis == 1u) { uy = u_out; } else { uz = u_out; }
             for (var q: u32 = 0u; q < Q; q = q + 1u) {
                 f[q] = eq_shifted(q, drho, ux, uy, uz);
             }

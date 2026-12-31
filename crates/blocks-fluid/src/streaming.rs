@@ -1,9 +1,9 @@
 //! M2-B: Coarse-to-fine grid sequencing (`2h -> h`), Momentum-Exchange hydrodynamic drag/lift,
 //! and progressive live-streaming callbacks with cooperative cancellation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use blocks_core::{Aabb, Result};
+use blocks_core::{Aabb, BlocksError, Result, check_cancelled};
 use blocks_geometry::GeometrySource;
 use blocks_gpu::WgpuBackend;
 use blocks_grid::{BRICK_DIM, BRICK_VOL, BrickGrid, DomainMode};
@@ -69,9 +69,27 @@ pub fn compute_momentum_exchange_force(
                     let mut ny = ly - CY[q];
                     let mut nz = lz - CZ[q];
                     let (mut dx, mut dy, mut dz) = (1usize, 1usize, 1usize);
-                    if nx < 0 { dx = 0; nx += 8; } else if nx >= 8 { dx = 2; nx -= 8; }
-                    if ny < 0 { dy = 0; ny += 8; } else if ny >= 8 { dy = 2; ny -= 8; }
-                    if nz < 0 { dz = 0; nz += 8; } else if nz >= 8 { dz = 2; nz -= 8; }
+                    if nx < 0 {
+                        dx = 0;
+                        nx += 8;
+                    } else if nx >= 8 {
+                        dx = 2;
+                        nx -= 8;
+                    }
+                    if ny < 0 {
+                        dy = 0;
+                        ny += 8;
+                    } else if ny >= 8 {
+                        dy = 2;
+                        ny -= 8;
+                    }
+                    if nz < 0 {
+                        dz = 0;
+                        nz += 8;
+                    } else if nz >= 8 {
+                        dz = 2;
+                        nz -= 8;
+                    }
                     let nb = adj[b][dz * 9 + dy * 3 + dx];
                     let f_back = if nb != blocks_grid::EMPTY_BRICK {
                         let nbi = nb as usize * BRICK_VOL
@@ -178,6 +196,10 @@ pub fn prolongate_macro_to_fine_populations(
 
 /// Coarse-to-fine grid-sequenced LBM solve (`2h` washout -> prolongate -> `h` polish) with
 /// optional progressive live-streaming callback and cooperative cancellation.
+///
+/// Builds the fine grid itself and returns it. A cancelled solve returns
+/// `BlocksError::Cancelled`; it never returns the coarse result in place of the fine one.
+#[allow(clippy::too_many_arguments)]
 pub fn solve_sequenced<F>(
     domain_bounds: Aabb,
     fine_voxel_size: f32,
@@ -186,46 +208,86 @@ pub fn solve_sequenced<F>(
     coarse_steps: usize,
     gpu: Option<&WgpuBackend>,
     cancel: Option<&AtomicBool>,
-    mut on_frame: F,
+    on_frame: F,
 ) -> Result<(BrickGrid, FluidResult)>
 where
     F: FnMut(&FluidFrame),
 {
-    // Stage 1: Coarse 2h washout (8x fewer cells, 2x larger dt -> ~16x faster establishment!)
-    let coarse_h = fine_voxel_size * 2.0;
-    let coarse_grid = BrickGrid::build(
-        source,
-        coarse_h,
-        DomainMode::SolidAndFluid { domain_bounds },
-    )?;
-    let mut coarse_prob = fine_problem.clone();
-    // Acoustic scaling: keep Mach identical on 2h grid by halving (tau - 0.5)
-    let tau_coarse = (0.5 + 0.5 * (fine_problem.config.tau_plus - 0.5)).max(0.508);
-    coarse_prob.config.tau_plus = tau_coarse;
-    coarse_prob.config.max_steps = coarse_steps;
-    coarse_prob.config.check_interval = coarse_steps.max(1);
-    let coarse_res = LbmSolver::solve(&coarse_grid, source, &coarse_prob, None, gpu)?;
-
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Ok((coarse_grid, coarse_res));
-    }
-
-    // Stage 2: Build fine grid, prolongate coarse macroscopic field, and polish with streaming!
+    check_cancelled(cancel, "before sequenced LBM grid build")?;
     let fine_grid = BrickGrid::build(
         source,
         fine_voxel_size,
         DomainMode::SolidAndFluid { domain_bounds },
     )?;
-    let init_pops =
-        prolongate_macro_to_fine_populations(&coarse_grid, &coarse_res, &fine_grid, fine_problem);
-    let fine_res = LbmSolver::solve_streaming(
+    let fine_res = solve_sequenced_on(
         &fine_grid,
+        source,
+        fine_problem,
+        coarse_steps,
+        gpu,
+        cancel,
+        on_frame,
+    )?;
+    Ok((fine_grid, fine_res))
+}
+
+/// Grid-sequenced solve on a caller-owned fine grid, so the returned field is always indexed
+/// by exactly the grid the caller holds (N-7). The result is the fine-grid solution or an error.
+pub fn solve_sequenced_on<F>(
+    fine_grid: &BrickGrid,
+    source: &dyn GeometrySource,
+    fine_problem: &FluidProblem,
+    coarse_steps: usize,
+    gpu: Option<&WgpuBackend>,
+    cancel: Option<&AtomicBool>,
+    mut on_frame: F,
+) -> Result<FluidResult>
+where
+    F: FnMut(&FluidFrame),
+{
+    let domain_bounds = match fine_grid.mode {
+        DomainMode::SolidAndFluid { domain_bounds } => domain_bounds,
+        DomainMode::SolidOnly => {
+            return Err(BlocksError::InvalidParameter(
+                "a fluid solve needs a grid built with DomainMode::SolidAndFluid".into(),
+            ));
+        }
+    };
+    // Stage 1: Coarse 2h washout (8x fewer cells, 2x larger dt -> ~16x faster establishment!)
+    let coarse_h = fine_grid.voxel_size * 2.0;
+    let coarse_grid = BrickGrid::build(
+        source,
+        coarse_h,
+        DomainMode::SolidAndFluid { domain_bounds },
+    )?;
+    // Acoustic scaling: keep Mach identical on 2h grid by halving (tau - 0.5)
+    let mut coarse_prob = crate::estimate::coarse_problem_2h(fine_problem);
+    coarse_prob.config.max_steps = coarse_steps.max(1);
+    coarse_prob.config.check_interval =
+        coarse_steps.clamp(1, fine_problem.config.check_interval.max(1));
+    // The coarse stage is a washout, not a result: it honours the cancel flag and its
+    // divergence check, and a cancel here is an error like anywhere else.
+    let coarse_res = LbmSolver::solve_streaming(
+        &coarse_grid,
+        source,
+        &coarse_prob,
+        None,
+        gpu,
+        cancel,
+        &mut |_: &FluidFrame| {},
+    )?;
+    check_cancelled(cancel, "between sequenced LBM stages")?;
+
+    // Stage 2: prolongate the coarse macroscopic field and polish on the fine grid.
+    let init_pops =
+        prolongate_macro_to_fine_populations(&coarse_grid, &coarse_res, fine_grid, fine_problem);
+    LbmSolver::solve_streaming(
+        fine_grid,
         source,
         fine_problem,
         Some(&init_pops),
         gpu,
         cancel,
         &mut on_frame,
-    )?;
-    Ok((fine_grid, fine_res))
+    )
 }

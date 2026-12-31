@@ -1,0 +1,105 @@
+name: Release binaries
+
+# Builds the three shipped binaries (blocksd, blocks-mcp, blocks) in release mode for the two
+# supported targets and uploads them as workflow artifacts. It does not publish anything: no
+# GitHub Release is created, nothing is signed, and nothing is notarised (see the placeholder
+# step below). The recipe is the one documented in docs/operations.md, "Release build".
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-binaries-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14 # Apple Silicon runner
+            target: aarch64-apple-darwin
+            machine: arm64
+          - os: ubuntu-22.04 # x86_64 runner; glibc 2.35 is the oldest glibc the binary will run on
+            target: x86_64-unknown-linux-gnu
+            machine: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Check the runner architecture matches the target
+        run: |
+          got="$(uname -m)"
+          if [ "$got" != "${{ matrix.machine }}" ]; then
+            echo "runner is $got but ${{ matrix.target }} needs ${{ matrix.machine }}; refusing to cross-build silently" >&2
+            exit 1
+          fi
+
+      # --locked: the committed Cargo.lock is the build.
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p blocksd -p blocks-mcp -p blocks-cli
+
+      - name: Smoke-test the binaries
+        run: |
+          bin="target/${{ matrix.target }}/release"
+          "$bin/blocksd" --help
+          "$bin/blocks-mcp" --help
+          "$bin/blocks" --help
+          file "$bin/blocksd" "$bin/blocks-mcp" "$bin/blocks"
+
+      - name: Package
+        id: package
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 --locked \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "blocksd"))')"
+          name="blocks-${version}-${{ matrix.target }}"
+          mkdir -p "dist/$name/docs"
+          cp "target/${{ matrix.target }}/release/blocksd" \
+             "target/${{ matrix.target }}/release/blocks-mcp" \
+             "target/${{ matrix.target }}/release/blocks" "dist/$name/"
+          cp LICENSE README.md "dist/$name/"
+          cp docs/operations.md "dist/$name/docs/"
+          cp -R schemas "dist/$name/schemas"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      # PLACEHOLDER — macOS code signing and notarisation are NOT implemented.
+      # This step is skipped whenever the APPLE_NOTARY_KEY secret is absent, which is the case
+      # today: the uploaded macOS binaries are unsigned and un-notarised, and Gatekeeper will
+      # quarantine them if they are downloaded with a browser. If the secret is ever added, the
+      # step fails on purpose so that nobody mistakes an unsigned artifact for a notarised one;
+      # replace its body with real `codesign` + `xcrun notarytool submit --wait` calls first.
+      - name: "PLACEHOLDER: notarise macOS binaries (not implemented)"
+        if: ${{ runner.os == 'macOS' && env.APPLE_NOTARY_KEY != '' }}
+        env:
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+        run: |
+          echo "APPLE_NOTARY_KEY is set, but signing/notarisation is a placeholder and does nothing." >&2
+          echo "Implement it in .github/workflows/release-binaries.yml before relying on it." >&2
+          exit 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            dist/${{ steps.package.outputs.name }}.tar.gz
+            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error

@@ -1,7 +1,8 @@
 //! Flat 2-level `8³` brick-sparse grid with precomputed 27-neighbor brick adjacency.
 
 use blocks_core::{
-    Aabb, BlocksError, FeatureRegion, Result, pack_oct_normal, unpack_oct_normal,
+    Aabb, BlocksError, FeatureRegion, GeometryResolutionReport, MIN_RESOLVED_WALL_VOXELS, Result,
+    pack_oct_normal, unpack_oct_normal,
 };
 use blocks_geometry::{GeometrySource, IntervalClass};
 use rayon::prelude::*;
@@ -56,6 +57,20 @@ pub struct GridStats {
     pub interior_fluid_voxels: usize,
     pub bricks_culled_by_interval: usize,
     pub bricks_fast_filled_interior: usize,
+    /// 5th-percentile wall thickness in voxels, sampled at build time by
+    /// [`BrickGrid::estimate_wall_thickness`] (`None` when the grid has no cut-boundary voxels).
+    pub min_wall_voxels: Option<f32>,
+    /// Region ids (`0` = untagged) owning at least one sampled wall thinner than two voxels.
+    pub thin_wall_region_ids: Vec<u16>,
+}
+
+/// Result of the ray-marched wall-thickness survey.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallThicknessEstimate {
+    /// 5th-percentile thickness in voxels (capped at the 8-voxel march length).
+    pub p5_voxels: f32,
+    /// Region ids (`0` = untagged) of the samples thinner than two voxels, sorted and unique.
+    pub thin_region_ids: Vec<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,16 +124,15 @@ struct BrickEvalResult {
 
 impl BrickGrid {
     /// Build a brick-sparse grid from any `GeometrySource` (Fidget SDF or Mesh-to-SDF).
-    pub fn build(
-        source: &dyn GeometrySource,
-        voxel_size: f32,
-        mode: DomainMode,
-    ) -> Result<Self> {
+    pub fn build(source: &dyn GeometrySource, voxel_size: f32, mode: DomainMode) -> Result<Self> {
         if !voxel_size.is_finite() || voxel_size <= 0.0 {
             return Err(BlocksError::InvalidParameter(
                 "voxel_size must be finite and positive".into(),
             ));
         }
+
+        // Bounds, scale and boundedness of the source are checked before anything is allocated.
+        source.validate()?;
 
         // Use a fractional padding offset (2.371 * h) so axis-aligned CAD faces slice cleanly
         // through boundary voxel interiors rather than straddling voxel faces at d_norm = ±0.5.
@@ -173,6 +187,8 @@ impl BrickGrid {
                 eval_single_brick(source, origin, voxel_size, coord, class, mode)
             })
             .collect();
+
+        ensure_evaluated(source, evaluated.iter())?;
 
         // Phase 3: Compact active bricks into contiguous SoA arrays and build coarse_dir + 27-neighbor adjacency.
         let mut coarse_dir = vec![EMPTY_BRICK; total_slots];
@@ -232,9 +248,11 @@ impl BrickGrid {
             interior_fluid_voxels,
             bricks_culled_by_interval,
             bricks_fast_filled_interior,
+            min_wall_voxels: None,
+            thin_wall_region_ids: Vec::new(),
         };
 
-        Ok(Self {
+        let mut grid = Self {
             origin,
             voxel_size,
             brick_dims,
@@ -251,7 +269,92 @@ impl BrickGrid {
             material_id,
             regions: source.feature_regions().to_vec(),
             stats,
-        })
+        };
+        grid.refresh_wall_thickness(source);
+        Ok(grid)
+    }
+
+    /// Re-sample wall thickness against `source` and store it in `stats` so every solver's
+    /// `ConfidenceReport` can report it without needing the geometry source.
+    pub fn refresh_wall_thickness(&mut self, source: &dyn GeometrySource) {
+        match self.estimate_wall_thickness(source) {
+            Some(est) => {
+                self.stats.min_wall_voxels = Some(est.p5_voxels);
+                self.stats.thin_wall_region_ids = est.thin_region_ids;
+            }
+            None => {
+                self.stats.min_wall_voxels = None;
+                self.stats.thin_wall_region_ids.clear();
+            }
+        }
+    }
+
+    /// Index of the voxel slot containing world point `p`, or `None` when `p` lies outside the
+    /// grid box or in a brick that was never allocated.
+    pub fn voxel_index_at(&self, p: [f32; 3]) -> Option<usize> {
+        let h = self.voxel_size;
+        let mut g = [0usize; 3];
+        for a in 0..3 {
+            let c = ((p[a] - self.origin[a]) / h).floor();
+            if !c.is_finite() || c < 0.0 {
+                return None;
+            }
+            g[a] = c as usize;
+        }
+        let nb = [
+            self.brick_dims[0] as usize,
+            self.brick_dims[1] as usize,
+            self.brick_dims[2] as usize,
+        ];
+        let b = [g[0] / BRICK_DIM, g[1] / BRICK_DIM, g[2] / BRICK_DIM];
+        if b[0] >= nb[0] || b[1] >= nb[1] || b[2] >= nb[2] {
+            return None;
+        }
+        let b_id = *self.coarse_dir.get(b[0] + nb[0] * (b[1] + nb[1] * b[2]))?;
+        if b_id == EMPTY_BRICK {
+            return None;
+        }
+        let l = [g[0] % BRICK_DIM, g[1] % BRICK_DIM, g[2] % BRICK_DIM];
+        Some(b_id as usize * BRICK_VOL + l[0] + BRICK_DIM * (l[1] + BRICK_DIM * l[2]))
+    }
+
+    /// Heap bytes held by this grid (used for session cache accounting).
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.coarse_dir.capacity() * size_of::<u32>()
+            + self.brick_coords.capacity() * size_of::<[u32; 3]>()
+            + self.brick_adj.capacity() * size_of::<[u32; 27]>()
+            + self.phi.capacity() * size_of::<f32>()
+            + self.vol_frac.capacity() * size_of::<f32>()
+            + self.surf_area.capacity() * size_of::<f32>()
+            + self.surf_normal_oct.capacity() * size_of::<u32>()
+            + self.flags_region.capacity() * size_of::<u32>()
+            + self.material_id.capacity() * size_of::<u16>()
+    }
+
+    /// `GeometryResolutionReport` for this grid, including the measured minimum wall thickness
+    /// and the names of regions with walls thinner than two voxels.
+    pub fn resolution_report(&self, active_voxels: usize) -> GeometryResolutionReport {
+        let underresolved_regions = self
+            .stats
+            .thin_wall_region_ids
+            .iter()
+            .map(|&rid| {
+                self.regions
+                    .iter()
+                    .find(|r| r.id == rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| "untagged_surface".to_string())
+            })
+            .collect();
+        GeometryResolutionReport {
+            voxel_size_m: self.voxel_size,
+            active_bricks: self.num_bricks(),
+            active_voxels,
+            cut_voxels: self.stats.cut_boundary_voxels,
+            min_wall_voxels: self.stats.min_wall_voxels,
+            underresolved_regions,
+        }
     }
 
     #[inline]
@@ -318,8 +421,16 @@ impl BrickGrid {
     /// Fast thin-wall thickness estimate (in voxels) for `ConfidenceReport::min_wall_voxels`.
     /// Samples cut-boundary voxels and walks inward along `-normal` to find local wall thickness.
     pub fn estimate_min_wall_voxels(&self, source: &dyn GeometrySource) -> Option<f32> {
+        self.estimate_wall_thickness(source).map(|e| e.p5_voxels)
+    }
+
+    /// Wall-thickness survey: 5th-percentile thickness plus the regions that own sub-2-voxel walls.
+    pub fn estimate_wall_thickness(
+        &self,
+        source: &dyn GeometrySource,
+    ) -> Option<WallThicknessEstimate> {
         let h = self.voxel_size;
-        let mut cut_samples: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let mut cut_samples: Vec<([f32; 3], [f32; 3], u16)> = Vec::new();
         for b in 0..self.num_bricks() {
             let base = b * BRICK_VOL;
             for lz in 0..BRICK_DIM {
@@ -335,7 +446,7 @@ impl BrickGrid {
                                 c[1] - self.phi[idx] * n[1],
                                 c[2] - self.phi[idx] * n[2],
                             ];
-                            cut_samples.push((p0, n));
+                            cut_samples.push((p0, n, unpack_region_id(self.flags_region[idx])));
                         }
                     }
                 }
@@ -346,13 +457,13 @@ impl BrickGrid {
         }
         // Subsample up to 256 boundary points evenly so this check stays < 1 ms.
         let stride = (cut_samples.len() / 256).max(1);
-        let probes: Vec<([f32; 3], [f32; 3])> =
+        let probes: Vec<([f32; 3], [f32; 3], u16)> =
             cut_samples.into_iter().step_by(stride).collect();
 
         // Check thickness along inward ray at distances 0.5h, 1.0h, 1.5h, ..., 8.0h.
         let steps: [f32; 16] = std::array::from_fn(|k| (k as f32 + 1.0) * 0.5);
         let mut pts = Vec::with_capacity(probes.len() * steps.len());
-        for &(p0, n) in &probes {
+        for &(p0, n, _) in &probes {
             for &s in &steps {
                 let d = s * h;
                 pts.push([p0[0] - d * n[0], p0[1] - d * n[1], p0[2] - d * n[2]]);
@@ -361,9 +472,16 @@ impl BrickGrid {
         let mut phis = vec![0.0f32; pts.len()];
         source.eval_sdf_batch(&pts, &mut phis);
 
+        let thin_limit =
+            MIN_RESOLVED_WALL_VOXELS - blocks_core::confidence::WALL_VOXELS_MEASUREMENT_SLACK;
         let mut thicknesses: Vec<f32> = Vec::with_capacity(probes.len());
-        for i in 0..probes.len() {
+        let mut thin_region_ids: Vec<u16> = Vec::new();
+        for (i, probe) in probes.iter().enumerate() {
             let row = &phis[i * steps.len()..(i + 1) * steps.len()];
+            // A non-finite SDF sample cannot be interpreted as "inside"; skip the ray.
+            if row.iter().any(|v| !v.is_finite()) {
+                continue;
+            }
             // Ignore rays that immediately graze outside (corner grazing)
             if row[0] > 0.05 * h {
                 continue;
@@ -378,7 +496,11 @@ impl BrickGrid {
                     break;
                 }
             }
-            thicknesses.push(exited_at.unwrap_or(8.0));
+            let t = exited_at.unwrap_or(8.0);
+            if t < thin_limit {
+                thin_region_ids.push(probe.2);
+            }
+            thicknesses.push(t);
         }
         if thicknesses.is_empty() {
             return None;
@@ -386,7 +508,17 @@ impl BrickGrid {
         thicknesses.sort_by(|a, b| a.total_cmp(b));
         // Report 5th percentile so a single sharp chamfer edge doesn't dominate the part metric.
         let p5_idx = (thicknesses.len() as f32 * 0.05) as usize;
-        Some(thicknesses[p5_idx.min(thicknesses.len() - 1)])
+        let p5_voxels = thicknesses[p5_idx.min(thicknesses.len() - 1)];
+        thin_region_ids.sort_unstable();
+        thin_region_ids.dedup();
+        if p5_voxels >= thin_limit {
+            // Fewer than 5% of samples are thin (sharp edges / chamfers): not a thin-wall part.
+            thin_region_ids.clear();
+        }
+        Some(WallThicknessEstimate {
+            p5_voxels,
+            thin_region_ids,
+        })
     }
 
     /// Incrementally re-evaluates only active bricks intersecting `dirty_aabb`, preserving
@@ -463,6 +595,7 @@ impl BrickGrid {
                 )
             })
             .collect();
+        ensure_evaluated(source, updated.iter().map(|(_, r)| r))?;
 
         for (bid, res) in updated {
             let base = bid as usize * BRICK_VOL;
@@ -474,6 +607,7 @@ impl BrickGrid {
         }
 
         self.geometry_hash = source.content_hash();
+        self.refresh_wall_thickness(source);
         let unchanged_bricks = self.num_bricks().saturating_sub(dirty_brick_ids.len());
         Ok(DirtyUpdateReport {
             dirty_brick_ids,
@@ -483,9 +617,32 @@ impl BrickGrid {
     }
 }
 
+/// A failed or NaN SDF evaluation is an error (N-14): the brick buffers would otherwise hold
+/// zeros or NaN that read as solid material.
+fn ensure_evaluated<'a>(
+    source: &dyn GeometrySource,
+    bricks: impl Iterator<Item = &'a BrickEvalResult>,
+) -> Result<()> {
+    if let Some(e) = source.evaluation_error() {
+        return Err(BlocksError::InvalidGeometry(format!(
+            "the geometry could not be evaluated: {e}"
+        )));
+    }
+    for b in bricks {
+        if b.phi.iter().any(|v| v.is_nan()) {
+            return Err(BlocksError::InvalidGeometry(format!(
+                "the signed distance field is NaN inside brick {:?}; the geometry is not defined there",
+                b.coord
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn coarse_slot(coord: [u32; 3], dims: [u32; 3]) -> usize {
-    coord[0] as usize + dims[0] as usize * (coord[1] as usize + dims[1] as usize * coord[2] as usize)
+    coord[0] as usize
+        + dims[0] as usize * (coord[1] as usize + dims[1] as usize * coord[2] as usize)
 }
 
 #[inline]
@@ -495,7 +652,14 @@ fn brick_world_aabb(origin: [f32; 3], brick_edge: f32, coord: [u32; 3]) -> Aabb 
         origin[1] + coord[1] as f32 * brick_edge,
         origin[2] + coord[2] as f32 * brick_edge,
     ];
-    Aabb::new(min, [min[0] + brick_edge, min[1] + brick_edge, min[2] + brick_edge])
+    Aabb::new(
+        min,
+        [
+            min[0] + brick_edge,
+            min[1] + brick_edge,
+            min[2] + brick_edge,
+        ],
+    )
 }
 
 fn build_adjacency(
@@ -516,7 +680,8 @@ fn build_adjacency(
                         let cy = by as i32 + dy;
                         let cz = bz as i32 + dz;
                         if cx >= 0 && cx < nx && cy >= 0 && cy < ny && cz >= 0 && cz < nz {
-                            adj[idx] = coarse_dir[coarse_slot([cx as u32, cy as u32, cz as u32], dims)];
+                            adj[idx] =
+                                coarse_dir[coarse_slot([cx as u32, cy as u32, cz as u32], dims)];
                         }
                         idx += 1;
                     }
@@ -658,5 +823,90 @@ fn eval_single_brick(
                 flags_region,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod evaluation_error_tests {
+    use super::*;
+    use blocks_geometry::SphereSdf;
+
+    /// A sphere whose evaluation can be made to fail, return NaN, or fail validation.
+    struct Faulty {
+        inner: SphereSdf,
+        nan: bool,
+        eval_error: bool,
+        invalid: bool,
+    }
+
+    impl GeometrySource for Faulty {
+        fn bounds(&self) -> Aabb {
+            self.inner.bounds()
+        }
+        fn content_hash(&self) -> u64 {
+            1
+        }
+        fn classify_aabb(&self, _aabb: Aabb, _margin: f32) -> IntervalClass {
+            IntervalClass::Intersecting
+        }
+        fn eval_sdf_batch(&self, points: &[[f32; 3]], out_phi: &mut [f32]) {
+            self.inner.eval_sdf_batch(points, out_phi);
+            if self.nan {
+                out_phi.fill(f32::NAN);
+            }
+        }
+        fn validate(&self) -> Result<()> {
+            if self.invalid {
+                Err(BlocksError::UnboundedSdf("test source".into()))
+            } else {
+                Ok(())
+            }
+        }
+        fn evaluation_error(&self) -> Option<String> {
+            self.eval_error.then(|| "jit failed".to_string())
+        }
+        fn feature_regions(&self) -> &[FeatureRegion] {
+            &[]
+        }
+        fn tag_boundary_voxels(&self, _: &[[f32; 3]], _: &[[f32; 3]], _: f32, out: &mut [u16]) {
+            out.fill(0);
+        }
+    }
+
+    fn faulty(nan: bool, eval_error: bool, invalid: bool) -> Faulty {
+        Faulty {
+            inner: SphereSdf::new([0.0, 0.0, 0.0], 0.01),
+            nan,
+            eval_error,
+            invalid,
+        }
+    }
+
+    #[test]
+    fn evaluation_failures_nan_fields_and_invalid_sources_fail_the_grid_build() {
+        BrickGrid::build(&faulty(false, false, false), 0.002, DomainMode::SolidOnly).unwrap();
+
+        let e = BrickGrid::build(&faulty(false, true, false), 0.002, DomainMode::SolidOnly)
+            .unwrap_err();
+        assert_eq!(e.code(), "invalid_geometry");
+        assert!(e.to_string().contains("jit failed"), "{e}");
+
+        let e = BrickGrid::build(&faulty(true, false, false), 0.002, DomainMode::SolidOnly)
+            .unwrap_err();
+        assert_eq!(e.code(), "invalid_geometry");
+        assert!(e.to_string().contains("NaN"), "{e}");
+
+        let e = BrickGrid::build(&faulty(false, false, true), 0.002, DomainMode::SolidOnly)
+            .unwrap_err();
+        assert_eq!(e.code(), "unbounded_sdf");
+
+        // The incremental path is guarded too.
+        let mut grid =
+            BrickGrid::build(&faulty(false, false, false), 0.002, DomainMode::SolidOnly).unwrap();
+        let dirty = Aabb::new([-0.002, -0.002, -0.002], [0.002, 0.002, 0.002]);
+        let e = grid
+            .update_dirty_bricks(&faulty(true, false, false), dirty)
+            .unwrap_err();
+        assert_eq!(e.code(), "invalid_geometry");
     }
 }

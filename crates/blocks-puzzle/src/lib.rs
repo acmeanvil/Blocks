@@ -1,24 +1,41 @@
-//! `blocks-puzzle` (M3): Seamless `Blocks -> Puzzle` ADR 0101 Design Package handoff,
-//! `blocks_estimate.json` hotspot oracle (`MeshRecipe.controls` for Puzzle ADR 0019),
-//! VTK ImageData (`.vti`) volumetric field exporter, and `Sprint <-> Blocks` `EntityRef`
-//! semantic tag translator.
+//! `blocks-puzzle`: file and wire formats around the Blocks engine.
+//!
+//! - [`estimate`]: the **study bundle** writer, an inspection folder for one solved study
+//!   (`bundle.json`, `blocks_estimate.json`, fields as VTI and CSV, geometry or a labelled
+//!   voxel proxy).
+//! - [`adr0101`]: reader for design-package folders used as a geometry *input*
+//!   (`validate_package`, `load_design_package_mesh`).
+//! - [`sprint`]: the strict Sprint verify request / response types (manifest schema `0.2`).
+//! - [`vti`]: field writers.
+//!
+//! The crate name is historical. Nothing here hands a study to Puzzle: the route from a design
+//! to a full-fidelity Puzzle solve is Sprint's native Puzzle-project export.
 
 pub mod adr0101;
 pub mod estimate;
+#[cfg(feature = "schema")]
+pub mod schema;
 pub mod sprint;
 pub mod vti;
 
 pub use adr0101::{
     DesignFieldRef, DesignInterface, DesignManifest, DesignParameter, DesignPart, FaceSignature,
     NamesManifest, PartKind, Provenance, extract_face_signatures, load_design_package_mesh,
-    validate_package,
+    resolve_package_path, validate_package,
 };
 pub use estimate::{
-    BlocksEstimate, EstimateScalars, ExportOptions, ExportedPackage, HotspotAnnotation,
-    PuzzleMeshControl, PuzzleQuantity, export_puzzle_handoff, mesh_controls_from_hotspots,
+    BlocksEstimate, BundleFieldFile, BundleGeometry, BundleGeometryKind, EstimateScalars,
+    ExportOptions, ExportPolicy, HotspotAnnotation, MeshControl, Quantity,
+    STUDY_BUNDLE_FORMAT_VERSION, STUDY_BUNDLE_KIND, StudyBundle, StudyBundleManifest,
+    check_export_destination, export_study_bundle, export_study_bundle_with_policy,
+    merge_study_bundle, mesh_controls_from_hotspots,
 };
 pub use sprint::{
-    SprintBcSpec, SprintHotspotSummary, SprintMaterialSpec, SprintMeshPayload, SprintTagManifest,
-    SprintVerifyResponse, sprint_manifest_to_study_spec, sprint_mesh_to_geometry,
+    InterpretedBc, MAX_SPRINT_TAGGED_FACES, SPRINT_BC_KINDS, SPRINT_MANIFEST_SCHEMA_VERSION,
+    SUPPORTED_SPRINT_SCHEMA_VERSIONS, SprintBcKind, SprintBcSpec, SprintFaceAnchor,
+    SprintHotspotSummary, SprintInterpretation, SprintMaterialSpec, SprintMaterialUsed,
+    SprintMeshPayload, SprintResultUnits, SprintTagManifest, SprintUnits, SprintVerifyResponse,
+    hotspots_to_sprint, interpret_sprint_manifest, sprint_manifest_capabilities,
+    sprint_manifest_to_study_spec, sprint_mesh_to_geometry, validate_sprint_request,
 };
-pub use vti::{VtiField, write_vti_from_grid};
+pub use vti::{VtiField, write_fields_csv, write_vti_from_grid};

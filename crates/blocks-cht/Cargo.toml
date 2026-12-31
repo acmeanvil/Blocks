@@ -12,3 +12,6 @@ blocks-geometry.workspace = true
 blocks-gpu.workspace = true
 blocks-grid.workspace = true
 rayon.workspace = true
+
+[lints]
+workspace = true

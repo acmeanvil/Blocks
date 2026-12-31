@@ -1,41 +1,86 @@
 //! Core `Session` orchestrating GPU context, model/grid caching, warm-starts,
-//! cancellation, probing, comparison, and Puzzle ADR 0101 handoffs.
+//! cancellation, probing, comparison, and study-bundle export (an inspection folder; the
+//! handoff to a full-fidelity solver is Sprint's own Puzzle-project export).
 
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use blocks_cht::{ChtProblem, ChtResult, ChtSolver, ChtThermalBc};
 use blocks_core::{
-    Aabb, BackendPreference, BlocksError, FeatureRegion, FeatureType, Hotspot, Physics, Result,
-    StudySpec,
+    Aabb, BackendPreference, BlocksError, FeatureRegion, FeatureTarget, FeatureType, Hotspot,
+    InterpretedFeature, InterpretedTarget, Physics, PhysicsFlag, Result, StudySpec,
+    check_cancelled, units,
 };
 use blocks_fluid::{
-    DomainFace, FluidBc, FluidProblem, FluidResult, LbmConfig, LbmSolver, solve_sequenced,
+    DomainFace, FluidBc, FluidFrame, FluidProblem, FluidResult, LbmConfig, LbmSolver,
+    pressure_drop_pa, solve_sequenced_on, two_grid_pressure_drop_estimate,
 };
 use blocks_geometry::{
     CylinderSdf, FeatureSdf, FidgetSource, GeometrySource, MeshSource, SphereSdf,
 };
 use blocks_gpu::{ComputeBackend, WgpuBackend};
-use blocks_grid::{
-    BRICK_DIM, BRICK_VOL, BrickGrid, DomainMode, EMPTY_BRICK, unpack_region_id,
-};
+use blocks_grid::{BRICK_DIM, BRICK_VOL, BrickGrid, DomainMode, unpack_region_id};
 use blocks_puzzle::{
-    DesignParameter, EstimateScalars, ExportOptions, ExportedPackage, PartKind, VtiField,
-    export_puzzle_handoff, load_design_package_mesh, sprint_mesh_to_geometry,
+    DesignParameter, EstimateScalars, ExportOptions, ExportPolicy, PartKind, StudyBundle, VtiField,
+    export_study_bundle_with_policy, load_design_package_mesh, sprint_mesh_to_geometry,
 };
 use blocks_solid::{
-    AgfemStructuralSolver, LocalPatchRefiner, ModalResult, StructuralProblem, StructuralResult,
-    StructuralSolver, modal::ModalSolver,
+    AgfemStructuralSolver, ElementStress, LocalPatchRefiner, MAX_MODAL_MODES, ModalResult,
+    ModalSolver, StructuralProblem, StructuralResult, StructuralSolver,
+    two_level_structural_estimate, two_level_structural_estimate_with,
 };
-use blocks_thermal::{SbmThermalSolver, ThermalProblem, ThermalResult, ThermalSolver};
+use blocks_thermal::{
+    SbmThermalSolver, ThermalProblem, ThermalResult, ThermalSolver, two_level_thermal_estimate,
+    two_level_thermal_estimate_with,
+};
 
 use crate::types::{
     CompareDelta, CompareReport, FieldBuffer, GeometrySourceSpec, LoadGeometryRequest,
     ModelSummary, ProbePointResult, ProbeQuery, ProbeRegionResult, ProbeResponse, SolveOptions,
     SolveSummary, StudySummary,
 };
+
+/// `SolveSummary::backend_used` for work that ran on the Rayon CPU path.
+pub const CPU_BACKEND: &str = "cpu (rayon)";
+/// `EstimatedUncertainty::method` when hotspot patch refinement supplied the peak estimate.
+pub const METHOD_PATCH_REFINEMENT: &str = "v2_local_patch_refinement_h_over_2";
+/// Info flag: the GPU could not take the job (buffers over the device limits, device lost,
+/// validation or out-of-memory error) and the solve ran on the CPU instead.
+pub const FLAG_GPU_FALLBACK_CPU: &str = "gpu_fallback_cpu";
+
+/// Smallest budget the constructors accept (smaller requests are raised to this).
+const MIN_SESSION_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+// Memory model used by the pre-solve guard (S-6 / N-9). Bytes are counted from the arrays the
+// solvers actually allocate, per voxel slot (`active_bricks * 512`) or per active solid voxel.
+/// `BrickGrid`: phi, vol_frac, surf_area (f32) + normal, flags (u32) + material (u16).
+const GRID_BYTES_PER_SLOT: usize = 22;
+/// D3Q19 LBM: two population buffers (2 x 76) + returned populations (76) + Bouzidi link
+/// fractions (72) + macro state (16) + node type (4) + velocity/pressure/mask result (17).
+const LBM_BYTES_PER_SLOT: usize = 337;
+/// CHT energy stage on top of the LBM: 7-point f64 operator (56) + rhs (8) + eight BiCGSTAB
+/// work vectors (64) + f64/f32 temperature (12) + coarse levels (~1/7 of the above).
+const CHT_ENERGY_BYTES_PER_SLOT: usize = 160;
+/// Thermal GMG-PCG: system arrays (28) + six PCG vectors and three V-cycle temporaries (36)
+/// + result (4) + coarse levels.
+const THERMAL_BYTES_PER_SLOT: usize = 72;
+/// Structural GMG-PCG per active voxel: element tables (56), node tables and 3x3 inverse
+/// diagonal (37), rhs/Dirichlet (24), five f64 PCG vectors (120), f32 V-cycle temporaries (48),
+/// prolongation lists (~90), coarse levels (~1/7), result displacement/stress/vM (~80).
+const SOLID_BYTES_PER_ACTIVE_VOXEL: usize = 500;
+/// The `2h` companion solve (error estimate or grid sequencing) adds one eighth.
+const COMPANION_SOLVE_NUM: usize = 9;
+const COMPANION_SOLVE_DEN: usize = 8;
+
+/// Upper bound on automatically chosen LBM steps (N-5). Reaching it is reported.
+const MAX_AUTO_LBM_STEPS: usize = 20_000;
+/// Flow-through times the automatic LBM step budget covers.
+const LBM_FLOW_THROUGH_PASSES: f64 = 3.0;
+/// Cell Reynolds number the coarse-grid viscosity floor enforces.
+const MAX_CELL_REYNOLDS: f64 = 20.0;
 
 struct ModelRecord {
     name: String,
@@ -50,8 +95,8 @@ struct ModelRecord {
 enum CachedSolveField {
     Solid {
         result: StructuralResult,
-        _modal: Option<ModalResult>,
-        /// Per-active-voxel von Mises stress [Pa] (same indexing as `BrickGrid`).
+        modal: Option<ModalResult>,
+        /// Per-voxel-slot von Mises stress [Pa] (same indexing as `BrickGrid`).
         voxel_vm_pa: Vec<f32>,
     },
     Thermal {
@@ -65,6 +110,87 @@ enum CachedSolveField {
     },
 }
 
+fn fluid_result_bytes(r: &FluidResult) -> usize {
+    r.velocity_m_s.capacity() * size_of::<[f32; 3]>()
+        + r.pressure_pa.capacity() * size_of::<f32>()
+        + r.is_fluid.capacity()
+        + r.populations.capacity() * size_of::<f32>()
+}
+
+fn check_len(what: &str, got: usize, want: usize) -> Result<()> {
+    if got == want {
+        Ok(())
+    } else {
+        Err(BlocksError::SolverFailure(format!(
+            "internal consistency: {what} has {got} entries but the stored grid has {want}; refusing to index it"
+        )))
+    }
+}
+
+fn check_fluid_lengths(r: &FluidResult, slots: usize) -> Result<()> {
+    check_len("fluid velocity field", r.velocity_m_s.len(), slots)?;
+    check_len("fluid pressure field", r.pressure_pa.len(), slots)?;
+    check_len("fluid mask", r.is_fluid.len(), slots)
+}
+
+impl CachedSolveField {
+    /// Heap bytes held by the cached result (session cache accounting).
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Solid {
+                result,
+                modal,
+                voxel_vm_pa,
+            } => {
+                result.nodal_displacement_m.capacity() * size_of::<f32>()
+                    + result.node_grid_coords.capacity() * size_of::<[u32; 3]>()
+                    + result.element_stresses.capacity() * size_of::<ElementStress>()
+                    + voxel_vm_pa.capacity() * size_of::<f32>()
+                    + modal.as_ref().map_or(0, |m| {
+                        m.mode_shapes
+                            .iter()
+                            .map(|s| s.capacity() * size_of::<f32>())
+                            .sum()
+                    })
+            }
+            Self::Thermal { result } => result.temperature_k.capacity() * size_of::<f32>(),
+            Self::Fluid { result } => fluid_result_bytes(result),
+            Self::Cht { result } => {
+                result.temperature_k.capacity() * size_of::<f32>()
+                    + fluid_result_bytes(&result.fluid)
+            }
+        }
+    }
+
+    /// Every field must be indexed by exactly `grid` (N-7); a mismatch is an error, never an
+    /// out-of-bounds read or a silently truncated field.
+    fn check_against(&self, grid: &BrickGrid) -> Result<()> {
+        let slots = grid.total_voxel_slots();
+        match self {
+            Self::Solid {
+                result,
+                voxel_vm_pa,
+                ..
+            } => {
+                check_len("von Mises field", voxel_vm_pa.len(), slots)?;
+                check_len(
+                    "nodal displacement field",
+                    result.nodal_displacement_m.len(),
+                    result.node_grid_coords.len() * 3,
+                )
+            }
+            Self::Thermal { result } => {
+                check_len("temperature field", result.temperature_k.len(), slots)
+            }
+            Self::Fluid { result } => check_fluid_lengths(result, slots),
+            Self::Cht { result } => {
+                check_len("temperature field", result.temperature_k.len(), slots)?;
+                check_fluid_lengths(&result.fluid, slots)
+            }
+        }
+    }
+}
+
 struct StudyRecord {
     model_id: String,
     spec: StudySpec,
@@ -72,6 +198,10 @@ struct StudyRecord {
     last_grid: Option<Arc<BrickGrid>>,
     last_summary: Option<SolveSummary>,
     last_field: Option<CachedSolveField>,
+    /// Session clock value of the last solve/probe/export (LRU eviction order).
+    last_used: AtomicU64,
+    /// `true` once the fields were evicted to stay inside the memory budget.
+    evicted: bool,
 }
 
 /// Long-lived in-process or daemon analysis session holding persistent GPU state,
@@ -82,20 +212,38 @@ pub struct Session {
     studies: HashMap<String, StudyRecord>,
     memory_budget_bytes: usize,
     next_id: AtomicU64,
+    /// Eight hex digits drawn once per session and carried by every id it hands out, so an id
+    /// from an earlier session (for example before a daemon restart) can never name a
+    /// different model or study in this one.
+    id_nonce: String,
+    clock: AtomicU64,
+}
+
+/// A fresh 32-bit session nonce as eight lowercase hex digits. `RandomState` is keyed from the
+/// operating system's random source; the clock and process id are mixed in as well.
+fn new_session_nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    if let Ok(t) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h.write_u128(t.as_nanos());
+    }
+    format!("{:08x}", h.finish() as u32)
+}
+
+fn is_cancelled(e: &BlocksError) -> bool {
+    matches!(e, BlocksError::Cancelled(_))
 }
 
 impl Session {
     /// Create a new `Session` with a VRAM/RAM memory budget (default recommendation: 1–2 GiB).
     /// Automatically initializes the `wgpu` Metal/Vulkan/DX12 backend when available.
+    /// Budgets below 64 MiB are raised to 64 MiB; use [`Session::set_memory_budget_bytes`] for
+    /// an exact value.
     pub fn new(memory_budget_bytes: usize) -> Self {
-        let gpu = WgpuBackend::new().ok().map(Arc::new);
-        Self {
-            gpu,
-            models: HashMap::new(),
-            studies: HashMap::new(),
-            memory_budget_bytes: memory_budget_bytes.max(64 * 1024 * 1024),
-            next_id: AtomicU64::new(1),
-        }
+        let mut s = Self::new_cpu_only(memory_budget_bytes);
+        s.gpu = WgpuBackend::new().ok().map(Arc::new);
+        s
     }
 
     /// Create a deterministic CPU-only `Session` (useful for GPU-less CI or unit tests).
@@ -104,8 +252,10 @@ impl Session {
             gpu: None,
             models: HashMap::new(),
             studies: HashMap::new(),
-            memory_budget_bytes: memory_budget_bytes.max(64 * 1024 * 1024),
+            memory_budget_bytes: memory_budget_bytes.max(MIN_SESSION_BUDGET_BYTES),
             next_id: AtomicU64::new(1),
+            id_nonce: new_session_nonce(),
+            clock: AtomicU64::new(1),
         }
     }
 
@@ -113,16 +263,165 @@ impl Session {
         self.gpu
             .as_ref()
             .map(|g| g.name().to_string())
-            .unwrap_or_else(|| "cpu (rayon)".into())
+            .unwrap_or_else(|| CPU_BACKEND.into())
     }
 
     pub fn memory_budget_bytes(&self) -> usize {
         self.memory_budget_bytes
     }
 
+    /// Set the memory budget exactly (no 64 MiB floor) and evict least-recently-used study
+    /// results until the cache fits. Returns the ids of the studies whose results were evicted.
+    pub fn set_memory_budget_bytes(&mut self, bytes: usize) -> Vec<String> {
+        self.memory_budget_bytes = bytes;
+        self.evict_to_fit(0, None)
+    }
+
+    /// Heap bytes currently held by cached grids and solved fields (each shared grid counted once).
+    pub fn cached_bytes(&self) -> usize {
+        let mut seen: Vec<*const BrickGrid> = Vec::new();
+        let mut total = 0usize;
+        let grids = self
+            .models
+            .values()
+            .filter_map(|m| m.cached_grid.as_ref().map(|(_, _, g)| g))
+            .chain(self.studies.values().filter_map(|s| s.last_grid.as_ref()));
+        for g in grids {
+            let p = Arc::as_ptr(g);
+            if !seen.contains(&p) {
+                seen.push(p);
+                total = total.saturating_add(g.heap_bytes());
+            }
+        }
+        for s in self.studies.values() {
+            if let Some(f) = &s.last_field {
+                total = total.saturating_add(f.heap_bytes());
+            }
+        }
+        total
+    }
+
+    /// Ids of all models / studies currently held by the session.
+    pub fn model_ids(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.models.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn study_ids(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.studies.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Remove a study and free its cached grid reference and solved fields.
+    pub fn drop_study(&mut self, study_id: &str) -> Result<()> {
+        self.studies
+            .remove(study_id)
+            .map(|_| ())
+            .ok_or_else(|| BlocksError::NotFound(format!("unknown study_id '{study_id}'")))
+    }
+
+    /// Remove a model, its cached grid and every study configured on it. Returns the ids of the
+    /// studies that were dropped with it.
+    pub fn drop_model(&mut self, model_id: &str) -> Result<Vec<String>> {
+        if self.models.remove(model_id).is_none() {
+            return Err(BlocksError::NotFound(format!(
+                "unknown model_id '{model_id}'"
+            )));
+        }
+        let mut dropped: Vec<String> = self
+            .studies
+            .iter()
+            .filter(|(_, s)| s.model_id == model_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        dropped.sort();
+        for id in &dropped {
+            self.studies.remove(id);
+        }
+        Ok(dropped)
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Evict least-recently-used study results (and the grid cache of their model) until
+    /// `cached_bytes() + extra_bytes <= memory_budget_bytes` or only `protect_study` is left.
+    fn evict_to_fit(&mut self, extra_bytes: usize, protect_study: Option<&str>) -> Vec<String> {
+        let protect_model: Option<String> = protect_study
+            .and_then(|id| self.studies.get(id))
+            .map(|s| s.model_id.clone());
+        let mut evicted = Vec::new();
+        while self.cached_bytes().saturating_add(extra_bytes) > self.memory_budget_bytes {
+            let lru = self
+                .studies
+                .iter()
+                .filter(|(id, s)| {
+                    Some(id.as_str()) != protect_study
+                        && (s.last_field.is_some() || s.last_grid.is_some())
+                })
+                .min_by_key(|(_, s)| s.last_used.load(Ordering::Relaxed))
+                .map(|(id, s)| (id.clone(), s.model_id.clone()));
+            if let Some((id, model_id)) = lru {
+                if let Some(s) = self.studies.get_mut(&id) {
+                    s.last_grid = None;
+                    s.last_field = None;
+                    s.evicted = true;
+                }
+                if protect_model.as_deref() != Some(model_id.as_str())
+                    && let Some(m) = self.models.get_mut(&model_id)
+                {
+                    m.cached_grid = None;
+                }
+                evicted.push(id);
+                continue;
+            }
+            // No study results left to evict: drop grid caches of other models.
+            let other_grid = self.models.iter_mut().find(|(id, m)| {
+                m.cached_grid.is_some() && protect_model.as_deref() != Some(id.as_str())
+            });
+            match other_grid {
+                Some((_, m)) => m.cached_grid = None,
+                None => break,
+            }
+        }
+        evicted
+    }
+
+    /// Solved state of a study, or a specific error when it is unknown, unsolved or evicted.
+    fn solved(
+        &self,
+        study_id: &str,
+    ) -> Result<(
+        &StudyRecord,
+        &Arc<BrickGrid>,
+        &CachedSolveField,
+        &SolveSummary,
+    )> {
+        let st = self
+            .studies
+            .get(study_id)
+            .ok_or_else(|| BlocksError::NotFound(format!("unknown study_id '{study_id}'")))?;
+        match (&st.last_grid, &st.last_field, &st.last_summary) {
+            (Some(grid), Some(field), Some(summary)) => {
+                field.check_against(grid)?;
+                st.last_used.store(self.tick(), Ordering::Relaxed);
+                Ok((st, grid, field, summary))
+            }
+            _ if st.evicted => Err(BlocksError::NotSolved(format!(
+                "results of study '{study_id}' were evicted from the session cache to stay within the memory budget; solve it again"
+            ))),
+            _ => Err(BlocksError::NotSolved(format!(
+                "study '{study_id}' has not been solved yet"
+            ))),
+        }
+    }
+
     fn alloc_id(&self, prefix: &str) -> String {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}_{n}")
+        format!("{prefix}_{}_{n}", self.id_nonce)
     }
 
     /// Register an arbitrary in-process `GeometrySource` (for zero-copy Rust embedding in Clay).
@@ -152,7 +451,7 @@ impl Session {
     }
 
     /// Load geometry from a declarative `LoadGeometryRequest` (Rhai, STL, 3MF, Sprint mesh,
-    /// Puzzle ADR 0101 package, or primitive).
+    /// ADR 0101 design-package folder, or primitive).
     pub fn load_geometry(&mut self, req: LoadGeometryRequest) -> Result<ModelSummary> {
         let (source, source_path, part_kind, parameters) = build_geometry_source(&req.source)?;
         let model_id = self.alloc_id("model");
@@ -180,9 +479,10 @@ impl Session {
         target_voxels: Option<usize>,
     ) -> Result<ModelSummary> {
         let (source, source_path, part_kind, parameters) = build_geometry_source(source_spec)?;
-        let rec = self.models.get_mut(model_id).ok_or_else(|| {
-            BlocksError::InvalidParameter(format!("unknown model_id '{model_id}'"))
-        })?;
+        let rec = self
+            .models
+            .get_mut(model_id)
+            .ok_or_else(|| BlocksError::NotFound(format!("unknown model_id '{model_id}'")))?;
         rec.source = source;
         rec.source_path = source_path;
         rec.part_kind = part_kind;
@@ -204,7 +504,7 @@ impl Session {
         fluid_domain: Option<Aabb>,
     ) -> Result<StudySummary> {
         if !self.models.contains_key(model_id) {
-            return Err(BlocksError::InvalidParameter(format!(
+            return Err(BlocksError::NotFound(format!(
                 "unknown model_id '{model_id}'"
             )));
         }
@@ -226,33 +526,45 @@ impl Session {
                 last_grid: None,
                 last_summary: None,
                 last_field: None,
+                last_used: AtomicU64::new(0),
+                evicted: false,
             },
         );
         Ok(summary)
     }
 
     /// Run (or warm-start re-solve) a configured study with optional cooperative cancellation.
+    ///
+    /// Nothing is cached unless the solve completes: a cancelled or failed solve leaves the
+    /// previous results, warm-start buffers and grid cache exactly as they were and returns
+    /// `BlocksError::Cancelled` / the solver error.
     pub fn solve(
         &mut self,
         study_id: &str,
         opts: SolveOptions,
         cancel: Option<&AtomicBool>,
     ) -> Result<SolveSummary> {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(BlocksError::SolverFailure("solve cancelled before start".into()));
+        check_cancelled(cancel, "before the solve started")?;
+        if opts.modal_modes > MAX_MODAL_MODES {
+            return Err(BlocksError::InvalidParameter(format!(
+                "modal_modes = {} exceeds the supported maximum of {MAX_MODAL_MODES}",
+                opts.modal_modes
+            )));
         }
 
         let (model_id, spec, fluid_domain) = {
-            let st = self.studies.get(study_id).ok_or_else(|| {
-                BlocksError::InvalidParameter(format!("unknown study_id '{study_id}'"))
-            })?;
+            let st = self
+                .studies
+                .get(study_id)
+                .ok_or_else(|| BlocksError::NotFound(format!("unknown study_id '{study_id}'")))?;
             (st.model_id.clone(), st.spec.clone(), st.fluid_domain)
         };
 
         let source = {
-            let mr = self.models.get(&model_id).ok_or_else(|| {
-                BlocksError::InvalidParameter(format!("unknown model_id '{model_id}'"))
-            })?;
+            let mr = self
+                .models
+                .get(&model_id)
+                .ok_or_else(|| BlocksError::NotFound(format!("unknown model_id '{model_id}'")))?;
             Arc::clone(&mr.source)
         };
 
@@ -262,402 +574,239 @@ impl Session {
             .unwrap_or_else(|| {
                 recommend_voxel_size(source.bounds(), spec.settings.target_active_voxels)
             });
-
-        let domain_mode = match spec.physics {
-            Physics::SolidMechanics | Physics::HeatTransfer => DomainMode::SolidOnly,
-            Physics::FluidFlow | Physics::ConjugateHeatTransfer => {
-                let dom = fluid_domain.unwrap_or_else(|| {
-                    let b = source.bounds();
-                    let s = b.size();
-                    let pad = s[0].max(s[1]).max(s[2]).max(4.0 * h);
-                    Aabb::new(
-                        [b.min[0] - 0.5 * pad, b.min[1] - 0.5 * pad, b.min[2] - 0.5 * pad],
-                        [b.max[0] + 1.5 * pad, b.max[1] + 0.5 * pad, b.max[2] + 0.5 * pad],
-                    )
-                });
-                DomainMode::SolidAndFluid { domain_bounds: dom }
-            }
-        };
-
-        // Guard against runaway memory allocations beyond session memory_budget_bytes.
-        let est_box = match domain_mode {
-            DomainMode::SolidOnly => source.bounds(),
-            DomainMode::SolidAndFluid { domain_bounds } => domain_bounds,
-        };
-        let s = est_box.size();
-        let est_voxels = ((s[0] / h).ceil().max(1.0)
-            * (s[1] / h).ceil().max(1.0)
-            * (s[2] / h).ceil().max(1.0)) as usize;
-        let bytes_per_vox = match spec.physics {
-            Physics::FluidFlow | Physics::ConjugateHeatTransfer => 120,
-            Physics::SolidMechanics => 64,
-            Physics::HeatTransfer => 32,
-        };
-        if est_voxels.saturating_mul(bytes_per_vox) > self.memory_budget_bytes * 4 {
+        if !(h.is_finite() && h > 0.0) {
             return Err(BlocksError::InvalidParameter(format!(
-                "requested voxel_size_m={h:.5} (~{est_voxels} bounding voxels) exceeds session memory budget ({} MB)",
-                self.memory_budget_bytes / (1024 * 1024)
+                "voxel_size_m = {h} must be finite and > 0"
             )));
         }
 
-        // Reuse cached BrickGrid if geometry + spacing + domain match.
-        let mode_key = domain_mode_key(&domain_mode);
-        let grid = {
-            let mr = self.models.get_mut(&model_id).unwrap();
-            if let Some((h_bits, mk, ref g)) = mr.cached_grid
-                && h_bits == h.to_bits()
-                && mk == mode_key
-                && g.geometry_hash == source.content_hash()
-            {
-                Arc::clone(g)
-            } else {
-                let built = Arc::new(BrickGrid::build(source.as_ref(), h, domain_mode)?);
-                mr.cached_grid = Some((h.to_bits(), mode_key, Arc::clone(&built)));
-                built
-            }
+        let is_fluid = matches!(
+            spec.physics,
+            Physics::FluidFlow | Physics::ConjugateHeatTransfer
+        );
+        let domain_mode = if is_fluid {
+            // The wake needs room on the side the flow leaves through.
+            let outlet = spec
+                .features
+                .iter()
+                .find(|f| f.feature_type == FeatureType::PressureOutlet)
+                .and_then(|f| single_face_target(f).ok())
+                .unwrap_or(DomainFace::XMax);
+            let dom =
+                fluid_domain.unwrap_or_else(|| default_fluid_domain(source.bounds(), h, outlet));
+            DomainMode::SolidAndFluid { domain_bounds: dom }
+        } else {
+            DomainMode::SolidOnly
         };
 
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(BlocksError::SolverFailure("solve cancelled after grid build".into()));
+        // Memory guard, stage 1 (before anything is allocated): the brick-rounded box is exactly
+        // what a fluid grid allocates, and an upper bound on what a solid grid can allocate.
+        let budget = self.memory_budget_bytes;
+        let budget_mb = budget as f64 / (1024.0 * 1024.0);
+        let (box_size, pad_voxels) = match domain_mode {
+            DomainMode::SolidOnly => (source.bounds().size(), 2.371f64),
+            DomainMode::SolidAndFluid { domain_bounds } => (domain_bounds.size(), 0.0),
+        };
+        let box_slots = bounding_slots(box_size, h, pad_voxels);
+        let per_slot = match spec.physics {
+            Physics::FluidFlow => GRID_BYTES_PER_SLOT + LBM_BYTES_PER_SLOT,
+            Physics::ConjugateHeatTransfer => {
+                GRID_BYTES_PER_SLOT + LBM_BYTES_PER_SLOT + CHT_ENERGY_BYTES_PER_SLOT
+            }
+            Physics::SolidMechanics | Physics::HeatTransfer => GRID_BYTES_PER_SLOT,
+        };
+        let pre_bytes = box_slots * per_slot as f64;
+        if !pre_bytes.is_finite() || pre_bytes > budget as f64 {
+            return Err(BlocksError::MemoryBudgetExceeded(format!(
+                "voxel_size_m={h:.6} needs about {:.0} MB for {box_slots:.3e} voxel slots ({per_slot} B/slot, {:?}); the session budget is {budget_mb:.0} MB. Use a coarser voxel size or a smaller domain.",
+                pre_bytes / (1024.0 * 1024.0),
+                spec.physics
+            )));
         }
 
+        // Reuse the cached BrickGrid if geometry + spacing + domain match; a newly built grid
+        // is only cached once the solve has succeeded.
+        let mode_key = domain_mode_key(&domain_mode);
+        let cached = self
+            .models
+            .get(&model_id)
+            .and_then(|mr| match &mr.cached_grid {
+                Some((h_bits, mk, g))
+                    if *h_bits == h.to_bits()
+                        && *mk == mode_key
+                        && g.geometry_hash == source.content_hash() =>
+                {
+                    Some(Arc::clone(g))
+                }
+                _ => None,
+            });
+        let grid_is_new = cached.is_none();
+        let grid = match cached {
+            Some(g) => g,
+            None => Arc::new(BrickGrid::build(source.as_ref(), h, domain_mode)?),
+        };
+        check_cancelled(cancel, "after the grid build")?;
+
+        // Memory guard, stage 2: exact slot and active-voxel counts.
+        let slots = grid.total_voxel_slots();
+        let solid_voxels = grid.stats.interior_solid_voxels + grid.stats.cut_boundary_voxels;
+        let companion = |b: usize| b.saturating_mul(COMPANION_SOLVE_NUM) / COMPANION_SOLVE_DEN;
+        let working_bytes = match spec.physics {
+            Physics::SolidMechanics => {
+                companion(solid_voxels.saturating_mul(SOLID_BYTES_PER_ACTIVE_VOXEL))
+                    .saturating_add(slots.saturating_mul(size_of::<f32>()))
+                    // Modal subspace: shapes plus K- and M-products, 3 f32 dofs per node each.
+                    .saturating_add(
+                        opts.modal_modes
+                            .saturating_mul(solid_voxels)
+                            .saturating_mul(36),
+                    )
+            }
+            Physics::HeatTransfer => companion(slots.saturating_mul(THERMAL_BYTES_PER_SLOT)),
+            // The 2h pressure-drop comparison solve (and grid sequencing) adds one eighth.
+            Physics::FluidFlow => companion(slots.saturating_mul(LBM_BYTES_PER_SLOT)),
+            Physics::ConjugateHeatTransfer => {
+                let b = slots.saturating_mul(LBM_BYTES_PER_SLOT + CHT_ENERGY_BYTES_PER_SLOT);
+                if opts.fluid_sequenced {
+                    companion(b)
+                } else {
+                    b
+                }
+            }
+        };
+        let required = grid.heap_bytes().saturating_add(working_bytes);
+        if required > budget {
+            return Err(BlocksError::MemoryBudgetExceeded(format!(
+                "this {:?} solve needs about {:.0} MB ({slots} voxel slots, {solid_voxels} solid voxels at voxel_size_m={h:.6}); the session budget is {budget_mb:.0} MB. Use a coarser voxel size.",
+                spec.physics,
+                required as f64 / (1024.0 * 1024.0)
+            )));
+        }
+        // Make room by evicting least-recently-used results of other studies.
+        let extra = if grid_is_new { required } else { working_bytes };
+        self.evict_to_fit(extra, Some(study_id));
+
+        // N-8: a GPU that already faulted is not handed a job. An explicit GPU request fails
+        // with the reason; `auto` falls back to the CPU and says so in the report.
+        let mut gpu_fallback: Option<String> = None;
         let gpu_ref: Option<&WgpuBackend> = match spec.settings.backend {
             BackendPreference::Cpu => None,
-            BackendPreference::Gpu => Some(self.gpu.as_deref().ok_or_else(|| {
-                BlocksError::GpuUnavailable("GPU requested but no wgpu adapter initialized".into())
-            })?),
-            BackendPreference::Auto => self.gpu.as_deref(),
+            BackendPreference::Gpu => {
+                let g = self.gpu.as_deref().ok_or_else(|| {
+                    BlocksError::GpuUnavailable(
+                        "GPU requested but no wgpu adapter initialized".into(),
+                    )
+                })?;
+                g.ensure_healthy()?;
+                Some(g)
+            }
+            BackendPreference::Auto => match self.gpu.as_deref() {
+                Some(g) => match g.ensure_healthy() {
+                    Ok(()) => Some(g),
+                    Err(e) => {
+                        gpu_fallback = Some(e.to_string());
+                        None
+                    }
+                },
+                None => None,
+            },
         };
-        let backend_used = gpu_ref
-            .map(|g| g.name().to_string())
-            .unwrap_or_else(|| "cpu (rayon)".into());
+        let auto_backend = matches!(spec.settings.backend, BackendPreference::Auto);
 
-        // Compute solid mass [kg] when solid material is present.
-        let solid_mass_kg = spec.solid_material.as_ref().map(|m| {
-            let h3 = (grid.voxel_size as f64).powi(3);
-            let vol_m3: f64 = grid.vol_frac.iter().map(|&v| v as f64 * h3).sum();
-            vol_m3 * m.density_kg_m3
-        });
-
-        let st = self.studies.get_mut(study_id).unwrap();
-        let (estimates, hotspots, confidence, warm_started, cached_field) = match spec.physics {
-            Physics::SolidMechanics => {
-                let mat = spec.solid_material.as_ref().unwrap();
-                let mut prob = StructuralProblem::from_features(&grid, mat, &spec.features)?;
-                prob.relative_tolerance = spec.settings.relative_tolerance;
-                prob.max_iterations = spec.settings.max_iterations;
-
-                let warm_guess = if spec.settings.warm_start {
-                    match &st.last_field {
-                        Some(CachedSolveField::Solid { result, .. }) => {
-                            Some(result.nodal_displacement_m.as_slice())
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let warm_started = warm_guess.is_some();
-
-                // Note: for slender/high-condition-number structural problems, StructuralSolver
-                // uses exact f64 outer PCG on CPU (Metal f32 operator has fast-math limits on 20:1 beams).
-                let struct_gpu = match spec.settings.backend {
-                    BackendPreference::Gpu => gpu_ref,
-                    _ => None,
-                };
-                let mut res = if opts.enable_agfem || opts.enable_sbm {
-                    let sbm_src = opts.enable_sbm.then_some(source.as_ref());
-                    let sbm_passes = if opts.enable_sbm { 2 } else { 0 };
-                    let (r, _ag_stats) =
-                        AgfemStructuralSolver::solve(&grid, &prob, sbm_src, sbm_passes)?;
-                    r
-                } else {
-                    StructuralSolver::solve(&grid, &prob, warm_guess, struct_gpu)?
-                };
-
-                // Optional V2 (M5) 2-level `h -> h/2` Local Patch Refinement on top-N hotspots!
-                if opts.refine_hotspots > 0 && !res.hotspots.is_empty() {
-                    let count = opts.refine_hotspots.min(res.hotspots.len());
-                    let mut refined_peak = res.peak_von_mises_pa;
-                    let mut max_delta_pct = 0.0f32;
-                    for hi in 0..count {
-                        if let Ok(patch) = LocalPatchRefiner::refine_hotspot(
-                            &grid,
-                            source.as_ref(),
-                            &prob,
-                            &res,
-                            hi,
-                            6.0,
-                            struct_gpu,
-                        ) {
-                            refined_peak = refined_peak.max(patch.fine_peak_vm_pa);
-                            max_delta_pct = max_delta_pct.max(patch.stress_delta_pct);
-                            res.hotspots[hi] = patch.refined_hotspot;
-                            res.solve_time_ms += patch.solve_time_ms;
-                        }
-                    }
-                    res.peak_von_mises_pa = refined_peak;
-                    res.min_safety_factor = prob
-                        .yield_strength_pa
-                        .filter(|_| refined_peak > 1.0)
-                        .map(|y| y / refined_peak);
-                    res.confidence.estimated_uncertainty.peak_gradient_pct = Some(max_delta_pct);
-                    res.confidence.estimated_uncertainty.method =
-                        "v2_local_patch_refinement_h_over_2".into();
-                }
-
-                let modal = if opts.modal_modes > 0 {
-                    Some(ModalSolver::solve(&grid, &prob, opts.modal_modes, None)?)
-                } else {
-                    None
-                };
-
-                // Scatter element von Mises stresses onto BrickGrid voxel slots for probing & .vti.
-                let mut voxel_vm_pa = vec![0.0f32; grid.total_voxel_slots()];
-                for es in &res.element_stresses {
-                    if es.voxel_idx < voxel_vm_pa.len() {
-                        voxel_vm_pa[es.voxel_idx] = es.von_mises_pa as f32;
-                    }
-                }
-
-                let estimates = EstimateScalars {
-                    max_displacement_m: Some(res.max_displacement_m),
-                    peak_von_mises_pa: Some(res.peak_von_mises_pa),
-                    min_safety_factor: res.min_safety_factor,
-                    mass_kg: solid_mass_kg,
-                    modal_frequencies_hz: modal
-                        .as_ref()
-                        .map(|m| m.modes.iter().map(|md| md.frequency_hz).collect())
-                        .unwrap_or_default(),
-                    solve_time_ms: Some(res.solve_time_ms),
-                    ..Default::default()
-                };
-                let hotspots = res.hotspots.clone();
-                let confidence = res.confidence.clone();
-                (
-                    estimates,
-                    hotspots,
-                    confidence,
-                    warm_started,
-                    CachedSolveField::Solid {
-                        result: res,
-                        _modal: modal,
-                        voxel_vm_pa,
-                    },
-                )
-            }
-            Physics::HeatTransfer => {
-                let mat = spec.solid_material.as_ref().unwrap();
-                let mut prob = ThermalProblem::from_features(&grid, mat, &spec.features)?;
-                prob.relative_tolerance = spec.settings.relative_tolerance.min(1e-4);
-                prob.max_iterations = spec.settings.max_iterations;
-
-                let warm_guess = if spec.settings.warm_start {
-                    match &st.last_field {
-                        Some(CachedSolveField::Thermal { result })
-                            if result.temperature_k.len() == grid.total_voxel_slots() =>
-                        {
-                            Some(result.temperature_k.as_slice())
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let warm_started = warm_guess.is_some();
-
-                let res = if opts.enable_sbm {
-                    SbmThermalSolver::solve(&grid, &prob, 4, gpu_ref)?
-                } else {
-                    ThermalSolver::solve(&grid, &prob, warm_guess, None, gpu_ref)?
-                };
-                let hotspots = extract_thermal_hotspots(&grid, &res.temperature_k, 5);
-                let estimates = EstimateScalars {
-                    mass_kg: solid_mass_kg,
-                    min_temperature_k: Some(res.min_temp_k),
-                    max_temperature_k: Some(res.max_temp_k),
-                    total_heat_flow_w: Some(res.convective_heat_loss_w.max(res.dirichlet_heat_in_w.abs())),
-                    solve_time_ms: Some(res.solve_time_ms),
-                    ..Default::default()
-                };
-                let confidence = res.confidence.clone();
-                (
-                    estimates,
-                    hotspots,
-                    confidence,
-                    warm_started,
-                    CachedSolveField::Thermal { result: res },
-                )
-            }
-            Physics::FluidFlow => {
-                let mat = spec.fluid_material.as_ref().unwrap();
-                let mut prob = fluid_problem_from_features(mat, &spec.features, h as f64)?;
-                if let Some(steps) = opts.fluid_max_steps {
-                    prob.config.max_steps = steps;
-                }
-
-                let warm_pops = if spec.settings.warm_start && !opts.fluid_sequenced {
-                    match &st.last_field {
-                        Some(CachedSolveField::Fluid { result })
-                            if result.populations.len() == grid.total_voxel_slots() * 19 =>
-                        {
-                            Some(result.populations.as_slice())
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let warm_started = warm_pops.is_some();
-
-                let (grid_used, res) = if opts.fluid_sequenced && !warm_started {
-                    let dom = match domain_mode {
-                        DomainMode::SolidAndFluid { domain_bounds } => domain_bounds,
-                        DomainMode::SolidOnly => source.bounds(),
-                    };
-                    let coarse_steps = (prob.config.max_steps / 3).max(200);
-                    let (seq_grid, seq_res) = solve_sequenced(
-                        dom,
-                        h,
-                        source.as_ref(),
-                        &prob,
-                        coarse_steps,
-                        gpu_ref,
-                        cancel,
-                        &mut |_: &blocks_fluid::FluidFrame| {},
-                    )?;
-                    (Arc::new(seq_grid), seq_res)
-                } else {
-                    let res = LbmSolver::solve_streaming(
-                        &grid,
-                        source.as_ref(),
-                        &prob,
-                        warm_pops,
-                        gpu_ref,
-                        cancel,
-                        &mut |_: &blocks_fluid::FluidFrame| {},
-                    )?;
-                    (Arc::clone(&grid), res)
-                };
-
-                let drag_mag = (res.drag_force_n[0].powi(2)
-                    + res.drag_force_n[1].powi(2)
-                    + res.drag_force_n[2].powi(2))
-                .sqrt();
-                let pressure_drop = estimate_pressure_drop(&grid_used, &res);
-                let hotspots = extract_fluid_hotspots(&grid_used, &res, 5);
-                let estimates = EstimateScalars {
-                    pressure_drop_pa: Some(pressure_drop),
-                    drag_force_n: Some(drag_mag),
-                    max_velocity_m_s: Some(res.max_velocity_m_s),
-                    max_mach: Some(res.max_mach),
-                    solve_time_ms: Some(res.solve_time_ms),
-                    ..Default::default()
-                };
-                let confidence = res.confidence.clone();
-                (
-                    estimates,
-                    hotspots,
-                    confidence,
-                    warm_started,
-                    CachedSolveField::Fluid { result: res },
-                )
-            }
-            Physics::ConjugateHeatTransfer => {
-                let solid_mat = spec.solid_material.as_ref().unwrap();
-                let fluid_mat = spec.fluid_material.as_ref().unwrap();
-                let mut cht_prob =
-                    cht_problem_from_features(&grid, solid_mat, fluid_mat, &spec.features, h as f64)?;
-                if let Some(steps) = opts.fluid_max_steps {
-                    cht_prob.fluid.config.max_steps = steps;
-                }
-                cht_prob.fluid_sequenced = opts.fluid_sequenced;
-
-                let warm_pops = if spec.settings.warm_start && !opts.fluid_sequenced {
-                    match &st.last_field {
-                        Some(CachedSolveField::Cht { result })
-                            if result.fluid.populations.len() == grid.total_voxel_slots() * 19 =>
-                        {
-                            Some(result.fluid.populations.as_slice())
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let warm_started = warm_pops.is_some();
-
-                let res = ChtSolver::solve(
+        let mut outcome = {
+            let st = self
+                .studies
+                .get(study_id)
+                .ok_or_else(|| BlocksError::NotFound(format!("unknown study_id '{study_id}'")))?;
+            let run = |gpu: Option<&WgpuBackend>| {
+                solve_physics(
+                    &spec,
+                    &opts,
                     &grid,
                     source.as_ref(),
-                    &cht_prob,
-                    warm_pops,
-                    gpu_ref,
+                    gpu,
+                    st.last_field.as_ref(),
                     cancel,
-                )?;
-                let hotspots = extract_thermal_hotspots(&grid, &res.temperature_k, 5);
-                let drag_mag = (res.fluid.drag_force_n[0].powi(2)
-                    + res.fluid.drag_force_n[1].powi(2)
-                    + res.fluid.drag_force_n[2].powi(2))
-                .sqrt();
-                let estimates = EstimateScalars {
-                    mass_kg: solid_mass_kg,
-                    min_temperature_k: Some(res.solid_min_temp_k),
-                    max_temperature_k: Some(res.solid_max_temp_k),
-                    total_heat_flow_w: Some(res.total_heat_in_w),
-                    pressure_drop_pa: Some(res.pressure_drop_pa),
-                    drag_force_n: Some(drag_mag),
-                    max_velocity_m_s: Some(res.fluid.max_velocity_m_s),
-                    max_mach: Some(res.fluid.max_mach),
-                    solve_time_ms: Some(res.total_time_ms),
-                    ..Default::default()
-                };
-                let confidence = res.confidence.clone();
-                (
-                    estimates,
-                    hotspots,
-                    confidence,
-                    warm_started,
-                    CachedSolveField::Cht { result: res },
                 )
+            };
+            match run(gpu_ref) {
+                // The job did not fit the device, or the device failed under it: the same
+                // solve is run again on the CPU. Any other error is the solve's own.
+                Err(BlocksError::GpuUnavailable(why)) if auto_backend && gpu_ref.is_some() => {
+                    gpu_fallback = Some(why);
+                    run(None)?
+                }
+                other => other?,
             }
         };
+        // A geometry script that failed while a solver sampled it (wall distances, boundary
+        // shifts) invalidates the result even though the grid itself was built.
+        if let Some(why) = source.evaluation_error() {
+            return Err(BlocksError::InvalidGeometry(format!(
+                "geometry evaluation failed during the solve: {why}"
+            )));
+        }
+        let mut extra_flags = source.ingestion_flags();
+        if let Some(why) = gpu_fallback {
+            extra_flags.push(PhysicsFlag::info(
+                FLAG_GPU_FALLBACK_CPU,
+                format!("The GPU could not run this solve, so it ran on the CPU: {why}"),
+            ));
+        }
+        if !extra_flags.is_empty() {
+            outcome.confidence.physics_flags.extend(extra_flags);
+            outcome.confidence.regrade();
+        }
+        let interpreted_features = interpret_features(&spec, &grid)?;
+        // The stored grid is the grid the fields were computed on, and they must match it.
+        outcome.field.check_against(&grid)?;
 
         let summary = SolveSummary {
             study_id: study_id.into(),
-            model_id,
+            model_id: model_id.clone(),
             physics: spec.physics,
-            backend_used,
-            warm_started,
+            backend_used: outcome.backend_used,
+            warm_started: outcome.warm_started,
             voxel_size_m: grid.voxel_size,
             active_bricks: grid.stats.active_bricks,
             active_voxels: grid.stats.interior_solid_voxels
                 + grid.stats.cut_boundary_voxels
                 + grid.stats.interior_fluid_voxels,
-            estimates,
-            hotspots,
-            confidence,
+            estimates: outcome.estimates,
+            hotspots: outcome.hotspots,
+            confidence: outcome.confidence,
+            fluid_viscosity_ratio: outcome.fluid_viscosity_ratio,
+            fluid_physical_reynolds: outcome.fluid_physical_reynolds,
+            fluid_effective_reynolds: outcome.fluid_effective_reynolds,
+            modal_converged: outcome.modal_converged,
+            interpreted_features,
         };
+
+        // Commit: only a completed solve reaches this point.
+        if grid_is_new && let Some(mr) = self.models.get_mut(&model_id) {
+            mr.cached_grid = Some((h.to_bits(), mode_key, Arc::clone(&grid)));
+        }
+        let tick = self.tick();
+        let st = self
+            .studies
+            .get_mut(study_id)
+            .ok_or_else(|| BlocksError::NotFound(format!("unknown study_id '{study_id}'")))?;
         st.last_grid = Some(grid);
         st.last_summary = Some(summary.clone());
-        st.last_field = Some(cached_field);
+        st.last_field = Some(outcome.field);
+        st.evicted = false;
+        st.last_used.store(tick, Ordering::Relaxed);
+        self.evict_to_fit(0, Some(study_id));
         Ok(summary)
     }
 
     /// Query solved fields at arbitrary world-space coordinates, named regions, or top-K hotspots.
     pub fn probe(&self, study_id: &str, query: ProbeQuery) -> Result<ProbeResponse> {
-        let st = self.studies.get(study_id).ok_or_else(|| {
-            BlocksError::InvalidParameter(format!("unknown study_id '{study_id}'"))
-        })?;
-        let grid = st.last_grid.as_ref().ok_or_else(|| {
-            BlocksError::SolverFailure(format!("study '{study_id}' has not been solved yet"))
-        })?;
-        let field = st.last_field.as_ref().unwrap();
-        let summary = st.last_summary.as_ref().unwrap();
+        let (st, grid, field, summary) = self.solved(study_id)?;
 
         let mut points = Vec::with_capacity(query.points_m.len());
         for &p in &query.points_m {
-            let vidx = locate_voxel(grid, p);
+            let vidx = grid.voxel_index_at(p);
             let (sdf_m, inside_solid) = match vidx {
                 Some(i) => (grid.phi[i], grid.vol_frac[i] >= 0.5),
                 None => (10.0 * grid.voxel_size, false),
@@ -682,8 +831,11 @@ impl Session {
                     if let Some(i) = vidx {
                         let vm = voxel_vm_pa[i] as f64;
                         pr.von_mises_pa = Some(vm);
-                        if let Some(yield_pa) =
-                            st.spec.solid_material.as_ref().and_then(|m| m.yield_strength_pa)
+                        if let Some(yield_pa) = st
+                            .spec
+                            .solid_material
+                            .as_ref()
+                            .and_then(|m| m.yield_strength_pa)
                             && vm > 1.0
                         {
                             pr.safety_factor = Some(yield_pa / vm);
@@ -786,20 +938,20 @@ impl Session {
 
     /// Compare two solved studies (e.g., design iteration A vs B).
     pub fn compare(&self, study_a: &str, study_b: &str) -> Result<CompareReport> {
-        let sa = self
-            .studies
-            .get(study_a)
-            .and_then(|s| s.last_summary.as_ref())
-            .ok_or_else(|| {
-                BlocksError::InvalidParameter(format!("study '{study_a}' not found or unsolved"))
-            })?;
-        let sb = self
-            .studies
-            .get(study_b)
-            .and_then(|s| s.last_summary.as_ref())
-            .ok_or_else(|| {
-                BlocksError::InvalidParameter(format!("study '{study_b}' not found or unsolved"))
-            })?;
+        // Summaries outlive field eviction, so an evicted study can still be compared. Unknown
+        // ids are `NotFound`; a study that was never solved is `NotSolved`.
+        let summary_of = |id: &str| -> Result<&SolveSummary> {
+            self.studies
+                .get(id)
+                .ok_or_else(|| BlocksError::NotFound(format!("unknown study_id '{id}'")))?
+                .last_summary
+                .as_ref()
+                .ok_or_else(|| {
+                    BlocksError::NotSolved(format!("study '{id}' has not been solved yet"))
+                })
+        };
+        let sa = summary_of(study_a)?;
+        let sb = summary_of(study_b)?;
         if sa.physics != sb.physics {
             return Err(BlocksError::InvalidParameter(format!(
                 "cannot compare studies with different physics ({:?} vs {:?})",
@@ -811,7 +963,11 @@ impl Session {
         let mut push_opt = |metric: &str, unit: &str, a: Option<f64>, b: Option<f64>| {
             if let (Some(va), Some(vb)) = (a, b) {
                 let d = vb - va;
-                let pct = if va.abs() > 1e-18 { 100.0 * d / va } else { 0.0 };
+                let pct = if va.abs() > 1e-18 {
+                    100.0 * d / va
+                } else {
+                    0.0
+                };
                 deltas.push(CompareDelta {
                     metric: metric.into(),
                     unit: unit.into(),
@@ -825,14 +981,49 @@ impl Session {
 
         let ea = &sa.estimates;
         let eb = &sb.estimates;
-        push_opt("mass", "kg", ea.mass_kg, eb.mass_kg);
-        push_opt("max_displacement", "m", ea.max_displacement_m, eb.max_displacement_m);
-        push_opt("peak_von_mises", "Pa", ea.peak_von_mises_pa, eb.peak_von_mises_pa);
-        push_opt("min_safety_factor", "1", ea.min_safety_factor, eb.min_safety_factor);
-        push_opt("max_temperature", "K", ea.max_temperature_k, eb.max_temperature_k);
-        push_opt("total_heat_flow", "W", ea.total_heat_flow_w, eb.total_heat_flow_w);
-        push_opt("pressure_drop", "Pa", ea.pressure_drop_pa, eb.pressure_drop_pa);
-        push_opt("drag_force", "N", ea.drag_force_n, eb.drag_force_n);
+        push_opt("mass", units::KILOGRAM, ea.mass_kg, eb.mass_kg);
+        push_opt(
+            "max_displacement",
+            units::METRE,
+            ea.max_displacement_m,
+            eb.max_displacement_m,
+        );
+        push_opt(
+            "peak_von_mises",
+            units::PASCAL,
+            ea.peak_von_mises_pa,
+            eb.peak_von_mises_pa,
+        );
+        push_opt(
+            "min_safety_factor",
+            units::DIMENSIONLESS,
+            ea.min_safety_factor,
+            eb.min_safety_factor,
+        );
+        push_opt(
+            "max_temperature",
+            units::KELVIN,
+            ea.max_temperature_k,
+            eb.max_temperature_k,
+        );
+        push_opt(
+            "total_heat_flow",
+            units::WATT,
+            ea.total_heat_flow_w,
+            eb.total_heat_flow_w,
+        );
+        push_opt(
+            "pressure_drop",
+            units::PASCAL,
+            ea.pressure_drop_pa,
+            eb.pressure_drop_pa,
+        );
+        push_opt(
+            "drag_force",
+            units::NEWTON,
+            ea.drag_force_n,
+            eb.drag_force_n,
+        );
 
         let summary = deltas
             .iter()
@@ -849,24 +1040,27 @@ impl Session {
         })
     }
 
-    /// Export a solved study as a complete Puzzle ADR 0101 Design Package + `blocks_estimate.json`
-    /// + optional `blocks_fields.vti`.
-    pub fn export_puzzle(
+    /// Write a solved study to `out_dir` as a study bundle for inspection: the estimate JSON,
+    /// the geometry (or a labelled proxy of it) and, with `write_vti`, the solved fields.
+    ///
+    /// This is not a handoff to a full-fidelity solver; that is Sprint's own Puzzle-project
+    /// export. With `overwrite == false` an existing non-empty `out_dir` is refused; with
+    /// `overwrite == true` only the bundle's own files are replaced.
+    pub fn export_study_bundle(
         &self,
         study_id: &str,
         out_dir: &Path,
         design_name: Option<&str>,
         write_vti: bool,
-    ) -> Result<ExportedPackage> {
-        let st = self.studies.get(study_id).ok_or_else(|| {
-            BlocksError::InvalidParameter(format!("unknown study_id '{study_id}'"))
+        overwrite: bool,
+    ) -> Result<StudyBundle> {
+        let (st, grid, field, summary) = self.solved(study_id)?;
+        let mr = self.models.get(&st.model_id).ok_or_else(|| {
+            BlocksError::NotFound(format!(
+                "model '{}' of study '{study_id}' no longer exists",
+                st.model_id
+            ))
         })?;
-        let mr = self.models.get(&st.model_id).unwrap();
-        let grid = st.last_grid.as_ref().ok_or_else(|| {
-            BlocksError::SolverFailure(format!("study '{study_id}' has not been solved yet"))
-        })?;
-        let summary = st.last_summary.as_ref().unwrap();
-        let field = st.last_field.as_ref().unwrap();
 
         let mut extra_vti_fields = Vec::new();
         if write_vti {
@@ -875,7 +1069,7 @@ impl Session {
                     extra_vti_fields.push(VtiField {
                         name: "von_mises_pa".into(),
                         role: "von_mises_stress".into(),
-                        unit: "Pa".into(),
+                        unit: units::PASCAL.into(),
                         components: 1,
                         values: voxel_vm_pa.clone(),
                         default_value: 0.0,
@@ -885,7 +1079,7 @@ impl Session {
                     extra_vti_fields.push(VtiField {
                         name: "temperature_k".into(),
                         role: "temperature".into(),
-                        unit: "K".into(),
+                        unit: units::KELVIN.into(),
                         components: 1,
                         values: result.temperature_k.clone(),
                         default_value: 293.15,
@@ -899,7 +1093,7 @@ impl Session {
                     extra_vti_fields.push(VtiField {
                         name: "velocity_m_s".into(),
                         role: "velocity".into(),
-                        unit: "m/s".into(),
+                        unit: units::METRE_PER_SECOND.into(),
                         components: 3,
                         values: vel_flat,
                         default_value: 0.0,
@@ -907,7 +1101,7 @@ impl Session {
                     extra_vti_fields.push(VtiField {
                         name: "pressure_pa".into(),
                         role: "pressure".into(),
-                        unit: "Pa".into(),
+                        unit: units::PASCAL.into(),
                         components: 1,
                         values: result.pressure_pa.clone(),
                         default_value: 0.0,
@@ -917,7 +1111,7 @@ impl Session {
                     extra_vti_fields.push(VtiField {
                         name: "temperature_k".into(),
                         role: "temperature".into(),
-                        unit: "K".into(),
+                        unit: units::KELVIN.into(),
                         components: 1,
                         values: result.temperature_k.clone(),
                         default_value: 293.15,
@@ -929,7 +1123,7 @@ impl Session {
                     extra_vti_fields.push(VtiField {
                         name: "velocity_m_s".into(),
                         role: "velocity".into(),
-                        unit: "m/s".into(),
+                        unit: units::METRE_PER_SECOND.into(),
                         components: 3,
                         values: vel_flat,
                         default_value: 0.0,
@@ -937,7 +1131,7 @@ impl Session {
                     extra_vti_fields.push(VtiField {
                         name: "pressure_pa".into(),
                         role: "pressure".into(),
-                        unit: "Pa".into(),
+                        unit: units::PASCAL.into(),
                         components: 1,
                         values: result.fluid.pressure_pa.clone(),
                         default_value: 0.0,
@@ -946,7 +1140,7 @@ impl Session {
             }
         }
 
-        export_puzzle_handoff(
+        export_study_bundle_with_policy(
             out_dir,
             grid,
             &st.spec,
@@ -962,19 +1156,16 @@ impl Session {
                 write_vti,
                 extra_vti_fields,
             },
+            ExportPolicy {
+                overwrite_existing: overwrite,
+            },
         )
     }
 
     /// Extract a dense volumetric `f32` field for `blocksd` `mmap` shared-memory transport or
     /// Sprint's WebGPU viewport overlay.
     pub fn extract_field_f32(&self, study_id: &str, field_name: &str) -> Result<FieldBuffer> {
-        let st = self.studies.get(study_id).ok_or_else(|| {
-            BlocksError::InvalidParameter(format!("unknown study_id '{study_id}'"))
-        })?;
-        let grid = st.last_grid.as_ref().ok_or_else(|| {
-            BlocksError::SolverFailure(format!("study '{study_id}' has not been solved yet"))
-        })?;
-        let field = st.last_field.as_ref().unwrap();
+        let (_st, grid, field, _summary) = self.solved(study_id)?;
 
         let nx = grid.brick_dims[0] as usize * BRICK_DIM;
         let ny = grid.brick_dims[1] as usize * BRICK_DIM;
@@ -982,9 +1173,11 @@ impl Session {
         let total = nx * ny * nz;
 
         let (components, unit, mut data) = match (field, field_name) {
-            (CachedSolveField::Solid { voxel_vm_pa, .. }, "von_mises_pa" | "default") => {
-                (1usize, "Pa", scatter_scalar(grid, voxel_vm_pa, 0.0, total, nx, ny))
-            }
+            (CachedSolveField::Solid { voxel_vm_pa, .. }, "von_mises_pa" | "default") => (
+                1usize,
+                "Pa",
+                scatter_scalar(grid, voxel_vm_pa, 0.0, total, nx, ny),
+            ),
             (CachedSolveField::Thermal { result }, "temperature_k" | "default") => (
                 1usize,
                 "K",
@@ -996,7 +1189,11 @@ impl Session {
                     .iter()
                     .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
                     .collect();
-                (1usize, "m/s", scatter_scalar(grid, &mag, 0.0, total, nx, ny))
+                (
+                    1usize,
+                    "m/s",
+                    scatter_scalar(grid, &mag, 0.0, total, nx, ny),
+                )
             }
             (CachedSolveField::Fluid { result }, "pressure_pa") => (
                 1usize,
@@ -1015,7 +1212,11 @@ impl Session {
                     .iter()
                     .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
                     .collect();
-                (1usize, "m/s", scatter_scalar(grid, &mag, 0.0, total, nx, ny))
+                (
+                    1usize,
+                    "m/s",
+                    scatter_scalar(grid, &mag, 0.0, total, nx, ny),
+                )
             }
             (CachedSolveField::Cht { result }, "pressure_pa") => (
                 1usize,
@@ -1045,6 +1246,520 @@ impl Session {
             components,
             data,
         })
+    }
+}
+
+/// Everything one completed physics solve hands back to `Session::solve`.
+struct PhysicsOutcome {
+    estimates: EstimateScalars,
+    hotspots: Vec<Hotspot>,
+    confidence: blocks_core::ConfidenceReport,
+    warm_started: bool,
+    backend_used: String,
+    field: CachedSolveField,
+    fluid_viscosity_ratio: Option<f64>,
+    fluid_physical_reynolds: Option<f64>,
+    fluid_effective_reynolds: Option<f64>,
+    modal_converged: Option<bool>,
+}
+
+/// Default analysis box around a body: half the largest body extent (at least four voxels)
+/// of clearance on every side and a further full extent on the outlet side for the wake.
+fn default_fluid_domain(b: Aabb, h: f32, outlet: DomainFace) -> Aabb {
+    let s = b.size();
+    let pad = s[0].max(s[1]).max(s[2]).max(4.0 * h);
+    let mut min = [
+        b.min[0] - 0.5 * pad,
+        b.min[1] - 0.5 * pad,
+        b.min[2] - 0.5 * pad,
+    ];
+    let mut max = [
+        b.max[0] + 0.5 * pad,
+        b.max[1] + 0.5 * pad,
+        b.max[2] + 0.5 * pad,
+    ];
+    if outlet.outward_sign() < 0 {
+        min[outlet.axis()] -= pad;
+    } else {
+        max[outlet.axis()] += pad;
+    }
+    Aabb::new(min, max)
+}
+
+fn gpu_name(gpu: Option<&WgpuBackend>) -> String {
+    gpu.map(|g| g.name().to_string())
+        .unwrap_or_else(|| CPU_BACKEND.into())
+}
+
+fn missing_material(physics: Physics, which: &str) -> BlocksError {
+    BlocksError::InvalidParameter(format!("{physics:?} study has no {which}"))
+}
+
+/// Number of voxel slots of the brick-rounded box of `size` at spacing `h` (as f64 so absurd
+/// requests cannot overflow).
+fn bounding_slots(size: [f32; 3], h: f32, pad_voxels: f64) -> f64 {
+    let mut slots = 1.0f64;
+    for s in size {
+        let voxels = (s.max(0.0) as f64 / h as f64) + 2.0 * pad_voxels;
+        slots *= (voxels / BRICK_DIM as f64).ceil().max(1.0) * BRICK_DIM as f64;
+    }
+    slots
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_physics(
+    spec: &StudySpec,
+    opts: &SolveOptions,
+    grid: &BrickGrid,
+    source: &dyn GeometrySource,
+    gpu_ref: Option<&WgpuBackend>,
+    previous: Option<&CachedSolveField>,
+    cancel: Option<&AtomicBool>,
+) -> Result<PhysicsOutcome> {
+    let solid_mass_kg = spec.solid_material.as_ref().map(|m| {
+        let h3 = (grid.voxel_size as f64).powi(3);
+        let vol_m3: f64 = grid.vol_frac.iter().map(|&v| v as f64 * h3).sum();
+        vol_m3 * m.density_kg_m3
+    });
+    let warm_allowed = spec.settings.warm_start;
+
+    match spec.physics {
+        Physics::SolidMechanics => {
+            let mat = spec
+                .solid_material
+                .as_ref()
+                .ok_or_else(|| missing_material(spec.physics, "solid_material"))?;
+            let mut prob = StructuralProblem::from_features(grid, mat, &spec.features)?;
+            prob.relative_tolerance = spec.settings.relative_tolerance;
+            prob.max_iterations = spec.settings.max_iterations;
+
+            let warm_guess = match previous {
+                Some(CachedSolveField::Solid { result, .. }) if warm_allowed => {
+                    Some(result.nodal_displacement_m.as_slice())
+                }
+                _ => None,
+            };
+            // The structural GMG only uses the GPU operator when the GPU is explicitly
+            // requested (the f32 Metal operator is not accurate enough for slender parts).
+            let struct_gpu = match spec.settings.backend {
+                BackendPreference::Gpu => gpu_ref,
+                _ => None,
+            };
+            let advanced = opts.enable_agfem || opts.enable_sbm;
+            let sbm_src = opts.enable_sbm.then_some(source);
+            let sbm_passes = if opts.enable_sbm { 2 } else { 0 };
+            let mut res = if advanced {
+                AgfemStructuralSolver::solve_cancellable(grid, &prob, sbm_src, sbm_passes, cancel)?
+                    .0
+            } else {
+                StructuralSolver::solve_cancellable(grid, &prob, warm_guess, struct_gpu, cancel)?
+            };
+            let backend_used = if advanced {
+                CPU_BACKEND.to_string()
+            } else {
+                gpu_name(struct_gpu)
+            };
+            let warm_started = res.warm_start_used;
+            let mut flags: Vec<PhysicsFlag> = Vec::new();
+
+            // Real 2h comparison solve (N-1b / N-2). No estimate is ever invented: if the 2h
+            // solve cannot be done the report stays `not_estimated` and says why.
+            if res.converged {
+                let est = if advanced {
+                    two_level_structural_estimate_with(
+                        source,
+                        grid,
+                        &prob,
+                        &res,
+                        cancel,
+                        &|g, _| {
+                            AgfemStructuralSolver::solve_cancellable(
+                                g, &prob, sbm_src, sbm_passes, cancel,
+                            )
+                            .map(|r| r.0)
+                        },
+                    )
+                } else {
+                    two_level_structural_estimate(source, grid, &prob, &res, cancel)
+                };
+                match est {
+                    Ok(e) => res.confidence.estimated_uncertainty = e.uncertainty(),
+                    Err(e) if is_cancelled(&e) => return Err(e),
+                    Err(e) => flags.push(PhysicsFlag::warning(
+                        "error_estimate_unavailable",
+                        format!("The 2h comparison solve could not be completed, so no discretisation error estimate is reported: {e}"),
+                    )),
+                }
+            }
+
+            // Optional 2-level `h -> h/2` local patch refinement on the top-N hotspots.
+            if opts.refine_hotspots > 0 {
+                let count = opts.refine_hotspots.min(res.hotspots.len());
+                let mut refined_peak = res.peak_von_mises_pa;
+                let mut max_delta_pct = 0.0f32;
+                let mut succeeded = 0usize;
+                let mut failures: Vec<String> = Vec::new();
+                if count == 0 {
+                    failures.push("the solve produced no hotspot to refine".into());
+                }
+                for hi in 0..count {
+                    match LocalPatchRefiner::refine_hotspot_cancellable(
+                        grid, source, &prob, &res, hi, 6.0, struct_gpu, cancel,
+                    ) {
+                        Ok(patch) => {
+                            refined_peak = refined_peak.max(patch.fine_peak_vm_pa);
+                            max_delta_pct = max_delta_pct.max(patch.stress_delta_pct);
+                            res.hotspots[hi] = patch.refined_hotspot;
+                            res.solve_time_ms += patch.solve_time_ms;
+                            succeeded += 1;
+                        }
+                        Err(e) if is_cancelled(&e) => return Err(e),
+                        Err(e) => failures.push(format!("hotspot {}: {e}", hi + 1)),
+                    }
+                }
+                if succeeded > 0 {
+                    res.peak_von_mises_pa = refined_peak;
+                    res.min_safety_factor = prob
+                        .yield_strength_pa
+                        .filter(|_| refined_peak > 1.0)
+                        .map(|y| y / refined_peak);
+                    res.confidence.estimated_uncertainty.peak_gradient_pct = Some(max_delta_pct);
+                    res.confidence.estimated_uncertainty.method = METHOD_PATCH_REFINEMENT.into();
+                }
+                if !failures.is_empty() {
+                    flags.push(PhysicsFlag::warning(
+                        "patch_refinement_failed",
+                        format!(
+                            "{} of {} requested hotspot refinements did not complete; those hotspots carry unrefined h-level values. {}",
+                            failures.len().max(opts.refine_hotspots - succeeded),
+                            opts.refine_hotspots,
+                            failures.join("; ")
+                        ),
+                    ));
+                }
+            }
+
+            let modal = if opts.modal_modes > 0 {
+                let m =
+                    ModalSolver::solve_cancellable(grid, &prob, opts.modal_modes, None, cancel)?;
+                if !m.converged {
+                    flags.push(PhysicsFlag::warning(
+                        "modal_unconverged",
+                        format!(
+                            "Modal subspace iteration stopped after {} iterations with eigenvalue change {:.2e} and inner residual {:.2e}; the frequencies are not converged.",
+                            m.subspace_iterations, m.max_eigen_rel_change, m.max_inner_residual
+                        ),
+                    ));
+                }
+                Some(m)
+            } else {
+                None
+            };
+            res.confidence.physics_flags.extend(flags);
+            res.confidence.regrade();
+
+            // Scatter element von Mises stresses onto BrickGrid voxel slots for probing & .vti.
+            let mut voxel_vm_pa = vec![0.0f32; grid.total_voxel_slots()];
+            for es in &res.element_stresses {
+                let slot = voxel_vm_pa.get_mut(es.voxel_idx).ok_or_else(|| {
+                    BlocksError::SolverFailure(format!(
+                        "internal consistency: element stress refers to voxel {} outside the grid",
+                        es.voxel_idx
+                    ))
+                })?;
+                *slot = es.von_mises_pa;
+            }
+
+            let estimates = EstimateScalars {
+                max_displacement_m: Some(res.max_displacement_m),
+                peak_von_mises_pa: Some(res.peak_von_mises_pa),
+                min_safety_factor: res.min_safety_factor,
+                mass_kg: solid_mass_kg,
+                modal_frequencies_hz: modal
+                    .as_ref()
+                    .map(|m| m.modes.iter().map(|md| md.frequency_hz).collect())
+                    .unwrap_or_default(),
+                solve_time_ms: Some(res.solve_time_ms),
+                ..Default::default()
+            };
+            Ok(PhysicsOutcome {
+                estimates,
+                hotspots: res.hotspots.clone(),
+                confidence: res.confidence.clone(),
+                warm_started,
+                backend_used,
+                modal_converged: modal.as_ref().map(|m| m.converged),
+                field: CachedSolveField::Solid {
+                    result: res,
+                    modal,
+                    voxel_vm_pa,
+                },
+                fluid_viscosity_ratio: None,
+                fluid_physical_reynolds: None,
+                fluid_effective_reynolds: None,
+            })
+        }
+        Physics::HeatTransfer => {
+            let mat = spec
+                .solid_material
+                .as_ref()
+                .ok_or_else(|| missing_material(spec.physics, "solid_material"))?;
+            let mut prob = ThermalProblem::from_features(grid, mat, &spec.features)?;
+            prob.relative_tolerance = spec.settings.relative_tolerance.min(1e-4);
+            prob.max_iterations = spec.settings.max_iterations;
+
+            let warm_guess = match previous {
+                Some(CachedSolveField::Thermal { result })
+                    if warm_allowed && result.temperature_k.len() == grid.total_voxel_slots() =>
+                {
+                    Some(result.temperature_k.as_slice())
+                }
+                _ => None,
+            };
+            let mut res = if opts.enable_sbm {
+                SbmThermalSolver::solve_cancellable(grid, &prob, 4, gpu_ref, cancel)?
+            } else {
+                ThermalSolver::solve_cancellable(grid, &prob, warm_guess, None, gpu_ref, cancel)?
+            };
+            // The SBM solver has no GPU path; the GMG solver uses the GPU operator when given.
+            let backend_used = if opts.enable_sbm {
+                CPU_BACKEND.to_string()
+            } else {
+                gpu_name(gpu_ref)
+            };
+
+            if res.converged {
+                let est = if opts.enable_sbm {
+                    two_level_thermal_estimate_with(source, grid, &prob, &res, cancel, &|g, _| {
+                        SbmThermalSolver::solve_cancellable(g, &prob, 4, None, cancel)
+                    })
+                } else {
+                    two_level_thermal_estimate(source, grid, &prob, &res, cancel)
+                };
+                match est {
+                    Ok(e) => res.confidence.estimated_uncertainty = e.uncertainty(),
+                    Err(e) if is_cancelled(&e) => return Err(e),
+                    Err(e) => res.confidence.physics_flags.push(PhysicsFlag::warning(
+                        "error_estimate_unavailable",
+                        format!("The 2h comparison solve could not be completed, so no discretisation error estimate is reported: {e}"),
+                    )),
+                }
+                res.confidence.regrade();
+            }
+
+            let hotspots = extract_thermal_hotspots(grid, &res.temperature_k, 5);
+            let estimates = EstimateScalars {
+                mass_kg: solid_mass_kg,
+                min_temperature_k: Some(res.min_temp_k),
+                max_temperature_k: Some(res.max_temp_k),
+                total_heat_flow_w: Some(
+                    res.convective_heat_loss_w
+                        .max(res.dirichlet_heat_in_w.abs()),
+                ),
+                solve_time_ms: Some(res.solve_time_ms),
+                ..Default::default()
+            };
+            Ok(PhysicsOutcome {
+                estimates,
+                hotspots,
+                confidence: res.confidence.clone(),
+                warm_started: res.warm_start_used,
+                backend_used,
+                field: CachedSolveField::Thermal { result: res },
+                fluid_viscosity_ratio: None,
+                fluid_physical_reynolds: None,
+                fluid_effective_reynolds: None,
+                modal_converged: None,
+            })
+        }
+        Physics::FluidFlow => {
+            let mat = spec
+                .fluid_material
+                .as_ref()
+                .ok_or_else(|| missing_material(spec.physics, "fluid_material"))?;
+            let (prob, mut flags) = fluid_problem_from_features(
+                mat,
+                &spec.features,
+                grid,
+                source.bounds(),
+                opts.fluid_max_steps,
+            )?;
+
+            let warm_pops = match previous {
+                Some(CachedSolveField::Fluid { result })
+                    if warm_allowed
+                        && !opts.fluid_sequenced
+                        && result.populations.len() == grid.total_voxel_slots() * 19 =>
+                {
+                    Some(result.populations.as_slice())
+                }
+                _ => None,
+            };
+            // Both paths solve on the caller's `grid`, so every field is indexed by it.
+            let mut res = if opts.fluid_sequenced && warm_pops.is_none() {
+                let coarse_steps = (prob.config.max_steps / 3).max(200);
+                solve_sequenced_on(
+                    grid,
+                    source,
+                    &prob,
+                    coarse_steps,
+                    gpu_ref,
+                    cancel,
+                    |_: &FluidFrame| {},
+                )?
+            } else {
+                LbmSolver::solve_streaming(
+                    grid,
+                    source,
+                    &prob,
+                    warm_pops,
+                    gpu_ref,
+                    cancel,
+                    &mut |_: &FluidFrame| {},
+                )?
+            };
+            check_fluid_lengths(&res, grid.total_voxel_slots())?;
+
+            let drag_mag = (res.drag_force_n[0].powi(2)
+                + res.drag_force_n[1].powi(2)
+                + res.drag_force_n[2].powi(2))
+            .sqrt();
+            // Inlet band minus outlet band on the faces the study names; a flow driven only by
+            // a body force has no such pair and is measured between the x faces.
+            let open = prob.open_boundaries()?;
+            let (inlet_face, outlet_face) = match (open.inlet, open.outlet) {
+                (Some((i, _)), Some((o, _))) => (i, o),
+                _ => (DomainFace::XMin, DomainFace::XMax),
+            };
+            let pressure_drop = pressure_drop_pa(grid, &res, inlet_face, outlet_face);
+            // Real 2h comparison solve for the pressure drop. No estimate is ever invented:
+            // if the 2h run cannot be done the report stays `not_estimated` and says why.
+            if res.steady && pressure_drop.is_some() && open.inlet.is_some() {
+                match two_grid_pressure_drop_estimate(
+                    source,
+                    grid,
+                    &prob,
+                    &res,
+                    inlet_face,
+                    outlet_face,
+                    gpu_ref,
+                    cancel,
+                ) {
+                    Ok(e) => res.confidence.estimated_uncertainty = e.uncertainty(),
+                    Err(e) if is_cancelled(&e) => return Err(e),
+                    Err(e @ BlocksError::GpuUnavailable(_)) => return Err(e),
+                    Err(e) => flags.push(PhysicsFlag::warning(
+                        "error_estimate_unavailable",
+                        format!("The 2h comparison solve could not be completed, so no discretisation error estimate is reported for the pressure drop: {e}"),
+                    )),
+                }
+            }
+            if pressure_drop.is_none() {
+                flags.push(PhysicsFlag::warning(
+                    "pressure_drop_unavailable",
+                    "No fluid voxels were found in both the inlet and the outlet band; no pressure drop is reported.",
+                ));
+            }
+            res.confidence.physics_flags.extend(flags);
+            res.confidence.regrade();
+
+            let hotspots = extract_fluid_hotspots(grid, &res, 5);
+            let estimates = EstimateScalars {
+                pressure_drop_pa: pressure_drop,
+                drag_force_n: Some(drag_mag),
+                max_velocity_m_s: Some(res.max_velocity_m_s),
+                max_mach: Some(res.max_mach),
+                solve_time_ms: Some(res.solve_time_ms),
+                ..Default::default()
+            };
+            Ok(PhysicsOutcome {
+                estimates,
+                hotspots,
+                confidence: res.confidence.clone(),
+                // Grid sequencing seeds the fine stage from its own 2h washout; only reuse of
+                // the previous solution counts as a warm start.
+                warm_started: warm_pops.is_some() && res.warm_start_used,
+                backend_used: gpu_name(gpu_ref),
+                fluid_viscosity_ratio: Some(res.viscosity_ratio),
+                fluid_physical_reynolds: res.physical_reynolds,
+                fluid_effective_reynolds: res.effective_reynolds,
+                modal_converged: None,
+                field: CachedSolveField::Fluid { result: res },
+            })
+        }
+        Physics::ConjugateHeatTransfer => {
+            let solid_mat = spec
+                .solid_material
+                .as_ref()
+                .ok_or_else(|| missing_material(spec.physics, "solid_material"))?;
+            let fluid_mat = spec
+                .fluid_material
+                .as_ref()
+                .ok_or_else(|| missing_material(spec.physics, "fluid_material"))?;
+            let (mut cht_prob, flags) = cht_problem_from_features(
+                grid,
+                solid_mat,
+                fluid_mat,
+                &spec.features,
+                source.bounds(),
+                opts.fluid_max_steps,
+            )?;
+            cht_prob.fluid_sequenced = opts.fluid_sequenced;
+
+            let warm_pops = match previous {
+                Some(CachedSolveField::Cht { result })
+                    if warm_allowed
+                        && !opts.fluid_sequenced
+                        && result.fluid.populations.len() == grid.total_voxel_slots() * 19 =>
+                {
+                    Some(result.fluid.populations.as_slice())
+                }
+                _ => None,
+            };
+            let mut res = ChtSolver::solve(grid, source, &cht_prob, warm_pops, gpu_ref, cancel)?;
+            let pressure_drop_known = !res
+                .confidence
+                .physics_flags
+                .iter()
+                .any(|f| f.code == "cht_pressure_drop_unavailable");
+            res.confidence.physics_flags.extend(flags);
+            res.confidence.regrade();
+
+            let hotspots = extract_thermal_hotspots(grid, &res.temperature_k, 5);
+            let drag_mag = (res.fluid.drag_force_n[0].powi(2)
+                + res.fluid.drag_force_n[1].powi(2)
+                + res.fluid.drag_force_n[2].powi(2))
+            .sqrt();
+            let estimates = EstimateScalars {
+                mass_kg: solid_mass_kg,
+                min_temperature_k: Some(res.solid_min_temp_k),
+                max_temperature_k: Some(res.solid_max_temp_k),
+                total_heat_flow_w: Some(res.total_heat_in_w),
+                pressure_drop_pa: pressure_drop_known.then_some(res.pressure_drop_pa),
+                drag_force_n: Some(drag_mag),
+                max_velocity_m_s: Some(res.fluid.max_velocity_m_s),
+                max_mach: Some(res.fluid.max_mach),
+                solve_time_ms: Some(res.total_time_ms),
+                ..Default::default()
+            };
+            // The LBM stage runs on the GPU when one is given; the energy solve is always CPU.
+            let backend_used = match gpu_ref {
+                Some(g) => format!("{} (flow) + {CPU_BACKEND} (energy)", g.name()),
+                None => CPU_BACKEND.to_string(),
+            };
+            Ok(PhysicsOutcome {
+                estimates,
+                hotspots,
+                confidence: res.confidence.clone(),
+                warm_started: warm_pops.is_some() && res.fluid.warm_start_used,
+                backend_used,
+                fluid_viscosity_ratio: Some(res.fluid.viscosity_ratio),
+                fluid_physical_reynolds: res.fluid.physical_reynolds,
+                fluid_effective_reynolds: res.fluid.effective_reynolds,
+                modal_converged: None,
+                field: CachedSolveField::Cht { result: res },
+            })
+        }
     }
 }
 
@@ -1081,7 +1796,12 @@ fn scatter_scalar(
 
 fn build_geometry_source(
     spec: &GeometrySourceSpec,
-) -> Result<(Arc<dyn GeometrySource>, Option<PathBuf>, PartKind, Vec<DesignParameter>)> {
+) -> Result<(
+    Arc<dyn GeometrySource>,
+    Option<PathBuf>,
+    PartKind,
+    Vec<DesignParameter>,
+)> {
     match spec {
         GeometrySourceSpec::Rhai {
             script,
@@ -1095,30 +1815,36 @@ fn build_geometry_source(
                 Aabb::new(*bounds_min_m, *bounds_max_m),
                 *world_to_model_scale,
             )?;
-            let engine = fidget::rhai::engine();
+            // Feature scripts run under the same size limits and operation budget as the
+            // geometry script, and their text is part of the model's content hash.
             for (idx, f) in features.iter().enumerate() {
-                let tree: fidget::context::Tree = engine.eval(&f.script).map_err(|e| {
-                    BlocksError::InvalidGeometry(format!(
-                        "feature '{}' rhai eval failed: {e}",
-                        f.name
-                    ))
-                })?;
                 let region = FeatureRegion {
                     id: (idx + 1) as u16,
                     name: f.name.clone(),
                     entity_ref: f.entity_ref.clone(),
                 };
-                src = src.with_feature_sdf(FeatureSdf::from_tree(region, tree));
+                src = src.with_feature_sdf(FeatureSdf::from_rhai(region, &f.script)?);
             }
             Ok((Arc::new(src), None, PartKind::Implicit, Vec::new()))
         }
         GeometrySourceSpec::StlFile { path, unit_scale } => {
-            let m = MeshSource::from_stl_file(path, *unit_scale)?;
-            Ok((Arc::new(m), Some(path.clone()), PartKind::Combined, Vec::new()))
+            // Mesh files carry no face names; the bounding-box faces are selectable instead.
+            let m = MeshSource::from_stl_file(path, *unit_scale)?.with_bbox_face_selectors()?;
+            Ok((
+                Arc::new(m),
+                Some(path.clone()),
+                PartKind::Combined,
+                Vec::new(),
+            ))
         }
         GeometrySourceSpec::ThreeMfFile { path } => {
-            let m = MeshSource::from_3mf_file(path)?;
-            Ok((Arc::new(m), Some(path.clone()), PartKind::Combined, Vec::new()))
+            let m = MeshSource::from_3mf_file(path)?.with_bbox_face_selectors()?;
+            Ok((
+                Arc::new(m),
+                Some(path.clone()),
+                PartKind::Combined,
+                Vec::new(),
+            ))
         }
         GeometrySourceSpec::DesignPackage { dir } => {
             let (dm, _names, mesh) = load_design_package_mesh(dir)?;
@@ -1197,32 +1923,6 @@ fn domain_mode_key(mode: &DomainMode) -> u64 {
     }
 }
 
-fn locate_voxel(grid: &BrickGrid, p: [f32; 3]) -> Option<usize> {
-    let h = grid.voxel_size;
-    let gx = ((p[0] - grid.origin[0]) / h).floor() as isize;
-    let gy = ((p[1] - grid.origin[1]) / h).floor() as isize;
-    let gz = ((p[2] - grid.origin[2]) / h).floor() as isize;
-    if gx < 0 || gy < 0 || gz < 0 {
-        return None;
-    }
-    let (ux, uy, uz) = (gx as usize, gy as usize, gz as usize);
-    let (bx, by, bz) = (ux / BRICK_DIM, uy / BRICK_DIM, uz / BRICK_DIM);
-    let [nbx, nby, nbz] = [
-        grid.brick_dims[0] as usize,
-        grid.brick_dims[1] as usize,
-        grid.brick_dims[2] as usize,
-    ];
-    if bx >= nbx || by >= nby || bz >= nbz {
-        return None;
-    }
-    let b_id = grid.coarse_dir[bx + nbx * (by + nby * bz)];
-    if b_id == EMPTY_BRICK {
-        return None;
-    }
-    let (lx, ly, lz) = (ux % BRICK_DIM, uy % BRICK_DIM, uz % BRICK_DIM);
-    Some(b_id as usize * BRICK_VOL + lx + BRICK_DIM * (ly + BRICK_DIM * lz))
-}
-
 fn nearest_nodal_displacement(
     grid: &BrickGrid,
     res: &StructuralResult,
@@ -1250,75 +1950,128 @@ fn nearest_nodal_displacement(
     })
 }
 
-fn parse_domain_face(name: &str) -> DomainFace {
-    match name.to_ascii_lowercase().as_str() {
-        "x_min" | "xmin" | "-x" | "inlet" => DomainFace::XMin,
-        "x_max" | "xmax" | "+x" | "outlet" => DomainFace::XMax,
-        "y_min" | "ymin" | "-y" => DomainFace::YMin,
-        "y_max" | "ymax" | "+y" => DomainFace::YMax,
-        "z_min" | "zmin" | "-z" => DomainFace::ZMin,
-        "z_max" | "zmax" | "+z" => DomainFace::ZMax,
-        _ => DomainFace::XMin,
+const DOMAIN_FACE_NAMES: &str = "x_min, x_max, y_min, y_max, z_min, z_max";
+
+/// Parse a domain-face name. Unknown names are an error (N-6): they used to fall back to
+/// `x_min`, silently moving a boundary condition onto the inlet face.
+fn parse_domain_face(name: &str) -> Result<DomainFace> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "x_min" | "xmin" | "-x" | "inlet" => Ok(DomainFace::XMin),
+        "x_max" | "xmax" | "+x" | "outlet" => Ok(DomainFace::XMax),
+        "y_min" | "ymin" | "-y" => Ok(DomainFace::YMin),
+        "y_max" | "ymax" | "+y" => Ok(DomainFace::YMax),
+        "z_min" | "zmin" | "-z" => Ok(DomainFace::ZMin),
+        "z_max" | "zmax" | "+z" => Ok(DomainFace::ZMax),
+        _ => Err(BlocksError::InvalidParameter(format!(
+            "unknown domain face '{name}' (expected one of: {DOMAIN_FACE_NAMES})"
+        ))),
     }
 }
 
+fn inward_normal(face: DomainFace) -> [f64; 3] {
+    match face {
+        DomainFace::XMin => [1.0, 0.0, 0.0],
+        DomainFace::XMax => [-1.0, 0.0, 0.0],
+        DomainFace::YMin => [0.0, 1.0, 0.0],
+        DomainFace::YMax => [0.0, -1.0, 0.0],
+        DomainFace::ZMin => [0.0, 0.0, 1.0],
+        DomainFace::ZMax => [0.0, 0.0, -1.0],
+    }
+}
+
+/// The single domain face an inlet/outlet feature names. No face is assumed.
+fn single_face_target(f: &blocks_core::Feature) -> Result<DomainFace> {
+    match f.targets.as_slice() {
+        [one] => parse_domain_face(one),
+        other => Err(BlocksError::InvalidParameter(format!(
+            "feature '{}' ({:?}) must name exactly one domain face, got {}",
+            f.id,
+            f.feature_type,
+            other.len()
+        ))),
+    }
+}
+
+/// Translate fluid features into a `FluidProblem`. Nothing is defaulted (N-15): the inlet
+/// speed, the outlet pressure, the faces and the viscosity must all be given. Returns the
+/// problem and the flags describing modelling decisions taken here (step budget).
 fn fluid_problem_from_features(
     material: &blocks_core::Material,
     features: &[blocks_core::Feature],
-    dx: f64,
-) -> Result<FluidProblem> {
+    grid: &BrickGrid,
+    body_bounds: Aabb,
+    max_steps_override: Option<usize>,
+) -> Result<(FluidProblem, Vec<PhysicsFlag>)> {
+    let dx = grid.voxel_size as f64;
     let mut bcs = Vec::new();
-    let mut u_char = 0.1f64;
-    let mut body_accel = [0.0f64; 3];
+    let mut inlet_speed: Option<f64> = None;
+    let mut body_accel: Option<[f64; 3]> = None;
 
     for f in features {
         match f.feature_type {
             FeatureType::VelocityInlet => {
-                let ux = f
-                    .values
-                    .get("U")
-                    .or_else(|| f.values.get("x"))
-                    .copied()
-                    .unwrap_or(0.1);
-                let uy = f.values.get("y").copied().unwrap_or(0.0);
-                let uz = f.values.get("z").copied().unwrap_or(0.0);
-                u_char = u_char.max((ux * ux + uy * uy + uz * uz).sqrt());
-                let face = f
-                    .targets
-                    .first()
-                    .map(|t| parse_domain_face(t))
-                    .unwrap_or(DomainFace::XMin);
+                let face = single_face_target(f)?;
+                // `U` is the speed along the inward face normal; `x`/`y`/`z` are components.
+                let n = inward_normal(face);
+                let u_n = f.values.get("U").copied().unwrap_or(0.0);
+                let mut v = [n[0] * u_n, n[1] * u_n, n[2] * u_n];
+                for (a, key) in ["x", "y", "z"].iter().enumerate() {
+                    if let Some(&c) = f.values.get(*key) {
+                        v[a] += c;
+                    }
+                }
+                let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if !(speed.is_finite() && speed > 0.0) {
+                    return Err(BlocksError::InvalidParameter(format!(
+                        "velocity inlet '{}' needs a non-zero speed ('U' along the face normal or 'x'/'y'/'z' components); none is assumed",
+                        f.id
+                    )));
+                }
+                if inlet_speed.replace(speed).is_some() {
+                    return Err(BlocksError::InvalidParameter(
+                        "more than one velocity inlet given; exactly one is supported".into(),
+                    ));
+                }
                 bcs.push(FluidBc::VelocityInlet {
                     face,
-                    velocity_m_s: [ux as f32, uy as f32, uz as f32],
+                    velocity_m_s: [v[0] as f32, v[1] as f32, v[2] as f32],
                 });
             }
             FeatureType::PressureOutlet => {
-                let p = f.values.get("p").copied().unwrap_or(0.0) as f32;
-                let face = f
-                    .targets
-                    .first()
-                    .map(|t| parse_domain_face(t))
-                    .unwrap_or(DomainFace::XMax);
+                let face = single_face_target(f)?;
+                let p = *f.values.get("p").ok_or_else(|| {
+                    BlocksError::InvalidParameter(format!(
+                        "pressure outlet '{}' is missing the gauge pressure 'p' [Pa]; none is assumed",
+                        f.id
+                    ))
+                })?;
                 bcs.push(FluidBc::PressureOutlet {
                     face,
-                    pressure_pa: p,
+                    pressure_pa: p as f32,
                 });
             }
             FeatureType::Symmetry => {
-                for t in &f.targets {
-                    bcs.push(FluidBc::Symmetry {
-                        face: parse_domain_face(t),
-                    });
-                }
+                return Err(BlocksError::UnsupportedFeature {
+                    physics: "fluid_flow".into(),
+                    feature: "symmetry (free-slip) on a fluid domain face is not yet supported; it would silently behave as a no-slip wall".into(),
+                });
             }
             FeatureType::BodyForce => {
-                body_accel = [
-                    f.values.get("fx").copied().unwrap_or(0.0) / material.density_kg_m3,
-                    f.values.get("fy").copied().unwrap_or(0.0) / material.density_kg_m3,
-                    f.values.get("fz").copied().unwrap_or(0.0) / material.density_kg_m3,
-                ];
+                if !["fx", "fy", "fz"].iter().any(|k| f.values.contains_key(*k)) {
+                    return Err(BlocksError::InvalidParameter(format!(
+                        "body force '{}' needs at least one of fx/fy/fz [N/m^3]",
+                        f.id
+                    )));
+                }
+                if body_accel.is_some() {
+                    return Err(BlocksError::InvalidParameter(
+                        "more than one body force given; combine them into one feature".into(),
+                    ));
+                }
+                let c = |k: &str| f.values.get(k).copied().unwrap_or(0.0) / material.density_kg_m3;
+                body_accel = Some([c("fx"), c("fy"), c("fz")]);
             }
+            // Solid surfaces and the lateral domain faces are no-slip walls by construction.
             FeatureType::Wall => {}
             other => {
                 return Err(BlocksError::UnsupportedFeature {
@@ -1329,17 +2082,83 @@ fn fluid_problem_from_features(
         }
     }
 
-    let nu_phys = material.kinematic_viscosity_m2_s().unwrap_or(1.5e-5);
-    // Subgrid coarse-grid LES floor: keep cell Reynolds number <= 20 so inline coarse LBM stays
-    // unconditionally low-Mach & stable at any user-supplied flow speed.
-    let nu_eff = nu_phys.max(u_char * dx / 20.0);
-    let mut cfg = LbmConfig::for_characteristic_velocity(nu_eff, dx, u_char, 0.10);
-    cfg.max_steps = 800;
-    cfg.check_interval = 200;
+    let u_char = inlet_speed.ok_or_else(|| {
+        BlocksError::IllPosed(
+            "a fluid study needs a velocity inlet; no inlet speed is assumed".into(),
+        )
+    })?;
+    let nu_phys = material.kinematic_viscosity_m2_s().ok_or_else(|| {
+        BlocksError::InvalidParameter(format!(
+            "fluid material '{}' is missing dynamic_viscosity_pa_s; no viscosity is assumed",
+            material.name
+        ))
+    })?;
+    // Coarse-grid stabilising floor: keep the cell Reynolds number <= MAX_CELL_REYNOLDS. When it
+    // engages the solver reports nu_eff/nu_phys, the effective Reynolds number and a Warning.
+    let nu_eff = nu_phys.max(u_char * dx / MAX_CELL_REYNOLDS);
+    let cfg = LbmConfig::for_characteristic_velocity(nu_eff, dx, u_char, 0.10);
     let mut prob = FluidProblem::new(material, bcs, cfg)?;
-    prob.kinematic_viscosity_m2_s = nu_eff;
-    prob.body_accel_m_s2 = body_accel;
-    Ok(prob)
+    if nu_eff > nu_phys {
+        prob = prob.with_effective_viscosity(nu_eff);
+    }
+    if let Some(a) = body_accel {
+        prob = prob.with_body_accel(a);
+    }
+    let open = prob.open_boundaries()?;
+    let stream_axis = open.inlet.map_or(0, |(face, _)| face.axis());
+    // Reynolds length scale: the larger cross-stream extent of the body.
+    let bs = body_bounds.size();
+    let l_char = bs[(stream_axis + 1) % 3].max(bs[(stream_axis + 2) % 3]) as f64;
+    if l_char.is_finite() && l_char > 0.0 {
+        prob = prob.with_reynolds_scales(u_char, l_char);
+    }
+
+    // Step budget from the flow-through time of the actual (brick-rounded) domain (N-5).
+    let mut flags = Vec::new();
+    // Streamwise path: the domain extent along the inlet normal, plus the extent along the
+    // outlet normal when the flow turns a corner.
+    let extent = |axis: usize| grid.brick_dims[axis] as f64 * BRICK_DIM as f64 * dx;
+    let domain_length_m = match open.outlet {
+        Some((face, _)) if face.axis() != stream_axis => extent(stream_axis) + extent(face.axis()),
+        _ => extent(stream_axis),
+    };
+    let needed = prob.flow_through_steps(dx, domain_length_m, u_char, LBM_FLOW_THROUGH_PASSES);
+    let max_steps = match max_steps_override {
+        Some(0) => {
+            return Err(BlocksError::InvalidParameter(
+                "fluid_max_steps must be >= 1".into(),
+            ));
+        }
+        Some(steps) => {
+            if steps < needed {
+                flags.push(PhysicsFlag::info(
+                    "lbm_step_budget_user_limited",
+                    format!(
+                        "fluid_max_steps = {steps} is below the {needed} steps of {LBM_FLOW_THROUGH_PASSES} flow-through times; steadiness is reported separately."
+                    ),
+                ));
+            }
+            steps
+        }
+        None if needed > MAX_AUTO_LBM_STEPS => {
+            flags.push(PhysicsFlag::warning(
+                "lbm_step_budget_truncated",
+                format!(
+                    "{LBM_FLOW_THROUGH_PASSES} flow-through times need {needed} LBM steps; the automatic budget stops at {MAX_AUTO_LBM_STEPS}. Pass fluid_max_steps to run longer."
+                ),
+            ));
+            MAX_AUTO_LBM_STEPS
+        }
+        None => needed,
+    };
+    prob.config.max_steps = max_steps;
+    prob.config.check_interval = (max_steps / 4).clamp(1, 200);
+    Ok((prob, flags))
+}
+
+enum ChtTarget {
+    Region(u16),
+    Face(DomainFace),
 }
 
 fn cht_problem_from_features(
@@ -1347,11 +2166,12 @@ fn cht_problem_from_features(
     solid_material: &blocks_core::Material,
     fluid_material: &blocks_core::Material,
     features: &[blocks_core::Feature],
-    dx: f64,
-) -> Result<ChtProblem> {
+    body_bounds: Aabb,
+    max_steps_override: Option<usize>,
+) -> Result<(ChtProblem, Vec<PhysicsFlag>)> {
     let mut fluid_feats = Vec::new();
     let mut thermal_bcs = Vec::new();
-    let mut t_ref_k = 293.15f64;
+    let mut inlet_temp_k: Option<f64> = None;
 
     let mut name_to_id: HashMap<&str, u16> = HashMap::new();
     for r in &grid.regions {
@@ -1360,88 +2180,117 @@ fn cht_problem_from_features(
             name_to_id.insert(eref.as_str(), r.id);
         }
     }
+    // A target is a geometry region first, a domain face second, and otherwise an error: it
+    // used to be applied to `x_min` when it matched nothing.
+    let resolve = |feature_id: &str, target: &str| -> Result<ChtTarget> {
+        if let Some(&rid) = name_to_id.get(target) {
+            return Ok(ChtTarget::Region(rid));
+        }
+        parse_domain_face(target).map(ChtTarget::Face).map_err(|_| {
+            BlocksError::InvalidParameter(format!(
+                "feature '{feature_id}': target '{target}' matches neither a geometry region nor a domain face ({DOMAIN_FACE_NAMES})"
+            ))
+        })
+    };
+    let need_targets = |f: &blocks_core::Feature| -> Result<()> {
+        if f.targets.is_empty() {
+            Err(BlocksError::InvalidParameter(format!(
+                "feature '{}' ({:?}) names no target region or face",
+                f.id, f.feature_type
+            )))
+        } else {
+            Ok(())
+        }
+    };
 
     for f in features {
         match f.feature_type {
             FeatureType::VelocityInlet => {
-                fluid_feats.push(f.clone());
-                let face = f
-                    .targets
-                    .first()
-                    .map(|t| parse_domain_face(t))
-                    .unwrap_or(DomainFace::XMin);
-                if let Some(&t_in) = f.values.get("T") {
-                    t_ref_k = t_in;
-                    thermal_bcs.push(ChtThermalBc::InletTemperature { face, temp_k: t_in });
-                } else {
-                    thermal_bcs.push(ChtThermalBc::InletTemperature {
-                        face,
-                        temp_k: t_ref_k,
-                    });
+                let face = single_face_target(f)?;
+                let t_in = *f.values.get("T").ok_or_else(|| {
+                    BlocksError::InvalidParameter(format!(
+                        "velocity inlet '{}' of a conjugate-heat-transfer study is missing the inlet temperature 'T' [K]; none is assumed",
+                        f.id
+                    ))
+                })?;
+                if inlet_temp_k.replace(t_in).is_some() {
+                    return Err(BlocksError::InvalidParameter(
+                        "more than one velocity inlet given; exactly one is supported".into(),
+                    ));
                 }
+                thermal_bcs.push(ChtThermalBc::InletTemperature { face, temp_k: t_in });
+                // The fluid translation does not know the thermal key.
+                let mut ff = f.clone();
+                ff.values.remove("T");
+                fluid_feats.push(ff);
             }
             FeatureType::PressureOutlet => {
+                thermal_bcs.push(ChtThermalBc::Outlet {
+                    face: single_face_target(f)?,
+                });
                 fluid_feats.push(f.clone());
-                let face = f
-                    .targets
-                    .first()
-                    .map(|t| parse_domain_face(t))
-                    .unwrap_or(DomainFace::XMax);
-                thermal_bcs.push(ChtThermalBc::Outlet { face });
             }
             FeatureType::Symmetry | FeatureType::BodyForce | FeatureType::Wall => {
                 fluid_feats.push(f.clone());
             }
             FeatureType::Temperature => {
+                need_targets(f)?;
                 let temp_k = *f.values.get("T").ok_or_else(|| {
-                    BlocksError::InvalidParameter("temperature feature missing 'T'".into())
+                    BlocksError::InvalidParameter(format!(
+                        "temperature feature '{}' missing 'T'",
+                        f.id
+                    ))
                 })?;
                 for t in &f.targets {
-                    if let Some(&rid) = name_to_id.get(t.as_str()) {
-                        thermal_bcs.push(ChtThermalBc::RegionTemperature {
-                            region_id: rid,
-                            temp_k,
-                        });
-                    } else {
-                        thermal_bcs.push(ChtThermalBc::SolidFaceTemperature {
-                            face: parse_domain_face(t),
-                            temp_k,
-                        });
-                    }
+                    thermal_bcs.push(match resolve(&f.id, t)? {
+                        ChtTarget::Region(region_id) => {
+                            ChtThermalBc::RegionTemperature { region_id, temp_k }
+                        }
+                        ChtTarget::Face(face) => {
+                            ChtThermalBc::SolidFaceTemperature { face, temp_k }
+                        }
+                    });
                 }
             }
             FeatureType::HeatFlux => {
+                need_targets(f)?;
                 if let Some(&power_w) = f.values.get("Q") {
+                    // Total power is distributed over the solid voxels on a domain face.
                     for t in &f.targets {
-                        thermal_bcs.push(ChtThermalBc::SolidFacePower {
-                            face: parse_domain_face(t),
-                            power_w,
-                        });
+                        let face = parse_domain_face(t).map_err(|_| {
+                            BlocksError::InvalidParameter(format!(
+                                "feature '{}': total power 'Q' [W] can only be applied on a domain face ({DOMAIN_FACE_NAMES}), got '{t}'; use flux 'q' [W/m^2] for a geometry region",
+                                f.id
+                            ))
+                        })?;
+                        thermal_bcs.push(ChtThermalBc::SolidFacePower { face, power_w });
                     }
                 } else {
                     let q = *f.values.get("q").ok_or_else(|| {
-                        BlocksError::InvalidParameter(
-                            "heat_flux feature missing 'q' [W/m^2] or 'Q' [W]".into(),
-                        )
+                        BlocksError::InvalidParameter(format!(
+                            "heat_flux feature '{}' missing 'q' [W/m^2] or 'Q' [W]",
+                            f.id
+                        ))
                     })?;
                     for t in &f.targets {
-                        if let Some(&rid) = name_to_id.get(t.as_str()) {
-                            thermal_bcs.push(ChtThermalBc::RegionHeatFlux {
-                                region_id: rid,
+                        thermal_bcs.push(match resolve(&f.id, t)? {
+                            ChtTarget::Region(region_id) => ChtThermalBc::RegionHeatFlux {
+                                region_id,
                                 q_w_m2: q,
-                            });
-                        } else {
-                            thermal_bcs.push(ChtThermalBc::SolidFaceHeatFlux {
-                                face: parse_domain_face(t),
-                                q_w_m2: q,
-                            });
-                        }
+                            },
+                            ChtTarget::Face(face) => {
+                                ChtThermalBc::SolidFaceHeatFlux { face, q_w_m2: q }
+                            }
+                        });
                     }
                 }
             }
             FeatureType::HeatGeneration => {
                 let q = *f.values.get("q").ok_or_else(|| {
-                    BlocksError::InvalidParameter("heat_generation feature missing 'q'".into())
+                    BlocksError::InvalidParameter(format!(
+                        "heat_generation feature '{}' missing 'q'",
+                        f.id
+                    ))
                 })?;
                 thermal_bcs.push(ChtThermalBc::SolidVolumetricHeat { q_w_m3: q });
             }
@@ -1454,65 +2303,119 @@ fn cht_problem_from_features(
         }
     }
 
-    let fluid_prob = fluid_problem_from_features(fluid_material, &fluid_feats, dx)?;
-    ChtProblem::new(solid_material, fluid_material, fluid_prob, t_ref_k, thermal_bcs)
+    let (fluid_prob, flags) = fluid_problem_from_features(
+        fluid_material,
+        &fluid_feats,
+        grid,
+        body_bounds,
+        max_steps_override,
+    )?;
+    let t_ref_k = inlet_temp_k.ok_or_else(|| {
+        BlocksError::IllPosed(
+            "a conjugate-heat-transfer study needs a velocity inlet with temperature 'T'".into(),
+        )
+    })?;
+    let prob = ChtProblem::new(
+        solid_material,
+        fluid_material,
+        fluid_prob,
+        t_ref_k,
+        thermal_bcs,
+    )?;
+    Ok((prob, flags))
 }
 
-fn estimate_pressure_drop(grid: &BrickGrid, res: &FluidResult) -> f64 {
-    let mut x_min = f32::INFINITY;
-    let mut x_max = f32::NEG_INFINITY;
-    for (b_id, &[bx, _, _]) in grid.brick_coords.iter().enumerate() {
-        let base = b_id * BRICK_VOL;
-        let ox = grid.origin[0] + (bx as usize * BRICK_DIM) as f32 * grid.voxel_size;
+/// Open area of a domain face on the solved grid [m^2]: the fluid voxels in the outermost
+/// layer (`solid == false`) or the solid ones (`solid == true`).
+fn domain_face_area_m2(grid: &BrickGrid, face: DomainFace, solid: bool) -> f64 {
+    let axis = face.axis();
+    let last = grid.brick_dims[axis] as usize * BRICK_DIM - 1;
+    let want = if face.outward_sign() < 0 { 0 } else { last };
+    let mut count = 0usize;
+    for (b, coord) in grid.brick_coords.iter().enumerate() {
         for lz in 0..BRICK_DIM {
             for ly in 0..BRICK_DIM {
                 for lx in 0..BRICK_DIM {
-                    let idx = base + lx + BRICK_DIM * (ly + BRICK_DIM * lz);
-                    if res.is_fluid[idx] {
-                        let x = ox + (lx as f32 + 0.5) * grid.voxel_size;
-                        x_min = x_min.min(x);
-                        x_max = x_max.max(x);
-                    }
-                }
-            }
-        }
-    }
-    if !x_min.is_finite() || (x_max - x_min) < 2.0 * grid.voxel_size {
-        return 0.0;
-    }
-    let band = 1.5 * grid.voxel_size;
-    let (mut p_in, mut n_in, mut p_out, mut n_out) = (0.0f64, 0usize, 0.0f64, 0usize);
-    for (b_id, &[bx, _, _]) in grid.brick_coords.iter().enumerate() {
-        let base = b_id * BRICK_VOL;
-        let ox = grid.origin[0] + (bx as usize * BRICK_DIM) as f32 * grid.voxel_size;
-        for lz in 0..BRICK_DIM {
-            for ly in 0..BRICK_DIM {
-                for lx in 0..BRICK_DIM {
-                    let idx = base + lx + BRICK_DIM * (ly + BRICK_DIM * lz);
-                    if !res.is_fluid[idx] {
+                    let l = [lx, ly, lz];
+                    if coord[axis] as usize * BRICK_DIM + l[axis] != want {
                         continue;
                     }
-                    let x = ox + (lx as f32 + 0.5) * grid.voxel_size;
-                    if x <= x_min + band {
-                        p_in += res.pressure_pa[idx] as f64;
-                        n_in += 1;
-                    } else if x >= x_max - band {
-                        p_out += res.pressure_pa[idx] as f64;
-                        n_out += 1;
+                    let idx = b * BRICK_VOL + lx + BRICK_DIM * (ly + BRICK_DIM * lz);
+                    if (grid.phi[idx] <= 0.0) == solid {
+                        count += 1;
                     }
                 }
             }
         }
     }
-    if n_in > 0 && n_out > 0 {
-        (p_in / n_in as f64) - (p_out / n_out as f64)
-    } else {
-        0.0
-    }
+    count as f64 * (grid.voxel_size as f64).powi(2)
+}
+
+/// Every feature of the study as it was applied on `grid`: each value with the SI unit it was
+/// read in, each target with what it resolved to and the surface area it covers there.
+fn interpret_features(spec: &StudySpec, grid: &BrickGrid) -> Result<Vec<InterpretedFeature>> {
+    let has_fluid_domain = matches!(grid.mode, DomainMode::SolidAndFluid { .. });
+    spec.features
+        .iter()
+        .map(|f| {
+            let rule_target = f.target_kind(spec.physics)?;
+            // Boundary conditions on the flow act on the open (fluid) part of a domain face,
+            // thermal ones on the solid cross-section that meets it.
+            let on_fluid = matches!(
+                f.feature_type,
+                FeatureType::VelocityInlet | FeatureType::PressureOutlet | FeatureType::Symmetry
+            );
+            let targets: Vec<InterpretedTarget> = f
+                .targets
+                .iter()
+                .map(|name| {
+                    let region = grid.regions.iter().find(|r| {
+                        r.name == *name || r.entity_ref.as_deref() == Some(name.as_str())
+                    });
+                    if let (Some(r), true) = (region, rule_target != FeatureTarget::DomainFace) {
+                        return InterpretedTarget {
+                            name: name.clone(),
+                            kind: FeatureTarget::Region,
+                            region_id: Some(r.id),
+                            area_m2: Some(grid.region_surface_area(r.id)),
+                        };
+                    }
+                    match parse_domain_face(name) {
+                        Ok(face) if has_fluid_domain && rule_target != FeatureTarget::None => {
+                            InterpretedTarget {
+                                name: name.clone(),
+                                kind: FeatureTarget::DomainFace,
+                                region_id: None,
+                                area_m2: Some(domain_face_area_m2(grid, face, !on_fluid)),
+                            }
+                        }
+                        // Not resolvable here: the solver has already accepted or refused
+                        // the feature; nothing is made up for it.
+                        _ => InterpretedTarget {
+                            name: name.clone(),
+                            kind: rule_target,
+                            region_id: None,
+                            area_m2: None,
+                        },
+                    }
+                })
+                .collect();
+            let areas: Vec<f64> = targets.iter().filter_map(|t| t.area_m2).collect();
+            Ok(InterpretedFeature {
+                id: f.id.clone(),
+                feature_type: f.feature_type,
+                values: f.values_with_units(spec.physics)?,
+                resolved_area_m2: (!areas.is_empty()).then(|| areas.iter().sum()),
+                targets,
+            })
+        })
+        .collect()
 }
 
 fn extract_thermal_hotspots(grid: &BrickGrid, temp_k: &[f32], top_k: usize) -> Vec<Hotspot> {
-    extract_scalar_hotspots(grid, temp_k, "temperature_k", top_k, |i| grid.vol_frac[i] >= 0.5)
+    extract_scalar_hotspots(grid, temp_k, "temperature_k", top_k, |i| {
+        grid.vol_frac[i] >= 0.5
+    })
 }
 
 fn extract_fluid_hotspots(grid: &BrickGrid, res: &FluidResult, top_k: usize) -> Vec<Hotspot> {
@@ -1596,12 +2499,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use blocks_core::{Feature, Material, SolverSettings};
     use blocks_puzzle::validate_package;
+    use std::collections::BTreeMap;
 
     #[test]
-    fn session_end_to_end_rhai_structural_warm_start_compare_probe_and_puzzle_export() {
+    fn session_end_to_end_rhai_structural_warm_start_compare_probe_and_study_bundle_export() {
         let mut session = Session::new(512 * 1024 * 1024);
 
         // Two design iterations: 10mm vs 12mm thick cantilever via Box (with exact named faces)
@@ -1681,7 +2584,10 @@ mod tests {
             .iter()
             .find(|d| d.metric == "max_displacement")
             .unwrap();
-        assert!(disp_delta.delta_pct < -30.0, "expected stiffer beam, got {disp_delta:?}");
+        assert!(
+            disp_delta.delta_pct < -30.0,
+            "expected stiffer beam, got {disp_delta:?}"
+        );
         assert!(r2.estimates.mass_kg.unwrap() > r1.estimates.mass_kg.unwrap());
 
         // Probe tip point & fixed region
@@ -1699,11 +2605,11 @@ mod tests {
         assert!(pr.points[0].displacement_m.unwrap()[1] < -1e-4);
         assert!(!pr.regions.is_empty());
 
-        // Export ADR 0101 Puzzle handoff package
+        // Export the study bundle (inspection folder)
         let tmp = std::env::temp_dir().join("blocks_engine_export_test");
         let _ = std::fs::remove_dir_all(&tmp);
         let exp = session
-            .export_puzzle(&s1.study_id, &tmp, Some("cantilever_v1"), true)
+            .export_study_bundle(&s1.study_id, &tmp, Some("cantilever_v1"), true, false)
             .unwrap();
         let dm = validate_package(&tmp).unwrap();
         assert_eq!(dm.format, 1);
@@ -1791,12 +2697,98 @@ mod tests {
         let tmp = std::env::temp_dir().join("blocks_engine_cht_export_test");
         let _ = std::fs::remove_dir_all(&tmp);
         let exp = session
-            .export_puzzle(&s.study_id, &tmp, Some("heated_block_cht"), true)
+            .export_study_bundle(&s.study_id, &tmp, Some("heated_block_cht"), true, false)
             .unwrap();
         assert!(exp.vti_file.unwrap().exists());
         let dm = validate_package(&tmp).unwrap();
         assert!(dm.fields.iter().any(|f| f.name == "temperature_k"));
         assert!(dm.fields.iter().any(|f| f.name == "velocity_m_s"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_faulted_gpu_falls_back_to_the_cpu_under_auto_and_fails_an_explicit_gpu_request() {
+        let mut s = Session::new(512 * 1024 * 1024);
+        if s.gpu.is_none() {
+            eprintln!("no GPU adapter on this machine; fallback test skipped");
+            return;
+        }
+        let m = s
+            .load_geometry(LoadGeometryRequest {
+                name: "bar".into(),
+                source: GeometrySourceSpec::Box {
+                    min_m: [0.0; 3],
+                    max_m: [0.04, 0.008, 0.008],
+                },
+                target_voxels: None,
+            })
+            .unwrap()
+            .model_id;
+        let spec = |backend| StudySpec {
+            name: "bar".into(),
+            physics: Physics::HeatTransfer,
+            solid_material: Some(Material::aluminum_6061_t6()),
+            fluid_material: None,
+            features: vec![
+                Feature {
+                    id: "hot".into(),
+                    feature_type: FeatureType::Temperature,
+                    targets: vec!["x_min".into()],
+                    values: [("T".to_string(), 400.0)].into_iter().collect(),
+                },
+                Feature {
+                    id: "cool".into(),
+                    feature_type: FeatureType::Convection,
+                    targets: vec!["x_max".into()],
+                    values: [("h".to_string(), 500.0), ("T_inf".to_string(), 300.0)]
+                        .into_iter()
+                        .collect(),
+                },
+            ],
+            settings: SolverSettings {
+                voxel_size_m: Some(0.002),
+                backend,
+                ..Default::default()
+            },
+        };
+        let auto = s
+            .configure_study(&m, spec(BackendPreference::Auto), None)
+            .unwrap()
+            .study_id;
+        let healthy = s.solve(&auto, SolveOptions::default(), None).unwrap();
+        assert_ne!(healthy.backend_used, CPU_BACKEND);
+        assert!(
+            !healthy
+                .confidence
+                .physics_flags
+                .iter()
+                .any(|f| f.code == FLAG_GPU_FALLBACK_CPU)
+        );
+
+        // The device is lost: `auto` runs on the CPU and says so; an explicit GPU request fails.
+        s.gpu
+            .as_ref()
+            .unwrap()
+            .record_fault("GPU device lost (test)");
+        let fell_back = s.solve(&auto, SolveOptions::default(), None).unwrap();
+        assert_eq!(fell_back.backend_used, CPU_BACKEND);
+        let flag = fell_back
+            .confidence
+            .physics_flags
+            .iter()
+            .find(|f| f.code == FLAG_GPU_FALLBACK_CPU)
+            .expect("fallback flag");
+        assert!(flag.message.contains("device lost"), "{}", flag.message);
+        let t = |r: &SolveSummary| r.estimates.max_temperature_k.unwrap();
+        assert!((t(&fell_back) - t(&healthy)).abs() < 0.05);
+
+        let explicit = s
+            .configure_study(&m, spec(BackendPreference::Gpu), None)
+            .unwrap()
+            .study_id;
+        let e = s
+            .solve(&explicit, SolveOptions::default(), None)
+            .unwrap_err();
+        assert_eq!(e.code(), "gpu_unavailable", "{e}");
     }
 }

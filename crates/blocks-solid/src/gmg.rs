@@ -10,11 +10,13 @@
 //! - Warm-starting across live CAD edits + free 2-level GMG Richardson uncertainty!
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use blocks_core::{
-    BlocksError, ConfidenceGrade, ConfidenceReport, EstimatedUncertainty, FlagSeverity,
-    GeometryResolutionReport, Hotspot, PhysicsFlag, ReadyForPuzzle, Result, unpack_oct_normal,
+    BlocksError, ConfidenceReport, EstimatedUncertainty, Hotspot, PhysicsFlag, Result,
+    check_cancelled, ensure_finite_f32, ensure_finite_scalar, is_converged, is_unconverged,
+    unpack_oct_normal,
 };
 use blocks_gpu::{DenseCholesky, WgpuBackend};
 use blocks_grid::{
@@ -31,6 +33,9 @@ use crate::stress::{ElementStress, StressRecovery};
 /// matching Puzzle ADR 0109!). Avoids artificial bending lever-arm bloat on thin 2–4 voxel walls and
 /// keeps element stiffness contrast = 1.0 for rapid GMG convergence.
 pub const SOLID_V_MIN: f32 = 0.5;
+
+/// Largest coarsest-level system solved exactly by dense `f64` Cholesky.
+pub const COARSE_CHOLESKY_MAX_DOFS: usize = 1800;
 
 /// One vertex-centered GMG level (`level 0` = fine spacing `h`, `level k` = `2^k h`).
 pub(crate) struct SolidGmgLevel {
@@ -148,7 +153,10 @@ impl SolidGmgLevel {
     }
 
     /// Coarsen a fine level by 2× into a coarse `C3D8I` level and populate exact trilinear prolongation!
-    pub fn build_coarse_from(fine: &mut SolidGmgLevel, problem: &StructuralProblem) -> Option<Self> {
+    pub fn build_coarse_from(
+        fine: &mut SolidGmgLevel,
+        problem: &StructuralProblem,
+    ) -> Option<Self> {
         let mut coarse_acc: HashMap<[u32; 3], f32> = HashMap::new();
         for (&ec, &scale) in fine
             .colored_elem_coords
@@ -438,24 +446,46 @@ impl SolidGmgLevel {
     /// One damped `3×3` block-Jacobi smoothing sweep: `u += omega * D_3x3^-1 * (rhs - K * u)`.
     pub fn smooth_block_jacobi(&self, u: &mut [f32], rhs: &[f32], omega: f32, scratch: &mut [f32]) {
         self.apply_cpu(u, scratch);
-        u.par_chunks_mut(3)
-            .enumerate()
-            .for_each(|(nid, un)| {
-                let d = nid * 3;
-                let rx = rhs[d] - scratch[d];
-                let ry = rhs[d + 1] - scratch[d + 1];
-                let rz = rhs[d + 2] - scratch[d + 2];
-                let inv = self.inv_diag_3x3[nid];
-                un[0] += omega * (inv[0] * rx + inv[3] * ry + inv[5] * rz);
-                un[1] += omega * (inv[3] * rx + inv[1] * ry + inv[4] * rz);
-                un[2] += omega * (inv[5] * rx + inv[4] * ry + inv[2] * rz);
-            });
+        u.par_chunks_mut(3).enumerate().for_each(|(nid, un)| {
+            let d = nid * 3;
+            let rx = rhs[d] - scratch[d];
+            let ry = rhs[d + 1] - scratch[d + 1];
+            let rz = rhs[d + 2] - scratch[d + 2];
+            let inv = self.inv_diag_3x3[nid];
+            un[0] += omega * (inv[0] * rx + inv[3] * ry + inv[5] * rz);
+            un[1] += omega * (inv[3] * rx + inv[1] * ry + inv[4] * rz);
+            un[2] += omega * (inv[5] * rx + inv[4] * ry + inv[2] * rz);
+        });
+    }
+
+    /// Like [`Self::build_coarse_cholesky`] but reports *why* no exact coarse solve is available
+    /// (too many DOFs, or the factorisation failed because the coarse matrix is not SPD).
+    pub fn build_coarse_cholesky_reported(&self) -> (Option<DenseCholesky>, Option<String>) {
+        let n_dofs = self.num_nodes * 3;
+        if n_dofs == 0 {
+            return (None, Some("coarsest level has no DOFs".into()));
+        }
+        if n_dofs > COARSE_CHOLESKY_MAX_DOFS {
+            return (
+                None,
+                Some(format!(
+                    "{n_dofs} coarse DOFs exceed the {COARSE_CHOLESKY_MAX_DOFS}-DOF dense Cholesky limit"
+                )),
+            );
+        }
+        match self.build_coarse_cholesky() {
+            Some(c) => (Some(c), None),
+            None => (
+                None,
+                Some("dense Cholesky factorisation failed (coarse stiffness is not positive definite)".into()),
+            ),
+        }
     }
 
     /// Assemble exact `f64` SPD dense matrix at the coarsest level and factorize with Cholesky.
     pub fn build_coarse_cholesky(&self) -> Option<DenseCholesky> {
         let n_dofs = self.num_nodes * 3;
-        if n_dofs == 0 || n_dofs > 1800 {
+        if n_dofs == 0 || n_dofs > COARSE_CHOLESKY_MAX_DOFS {
             return None;
         }
         let mut mat = vec![0.0f64; n_dofs * n_dofs];
@@ -485,9 +515,7 @@ impl SolidGmgLevel {
         }
         // Identity on constrained DOFs + tiny diagonal regularization for any unconstrained floating node
         for i in 0..n_dofs {
-            if self.constrained[i] {
-                mat[i * n_dofs + i] = 1.0;
-            } else if mat[i * n_dofs + i] <= 1e-18 {
+            if self.constrained[i] || mat[i * n_dofs + i] <= 1e-18 {
                 mat[i * n_dofs + i] = 1.0;
             }
         }
@@ -513,27 +541,24 @@ impl SolidGmgLevel {
 
     /// Trilinear prolongation `u_fine += P * e_coarse` (respecting fine Dirichlet constraints).
     pub fn prolongate_add_from(&self, coarse_e: &[f32], fine_u: &mut [f32]) {
-        fine_u
-            .par_chunks_mut(3)
-            .enumerate()
-            .for_each(|(fi, dst)| {
-                let (mut dx, mut dy, mut dz) = (0.0f32, 0.0f32, 0.0f32);
-                for &(cid, w) in &self.prolong_from_coarse[fi] {
-                    let cd = cid as usize * 3;
-                    dx += w * coarse_e[cd];
-                    dy += w * coarse_e[cd + 1];
-                    dz += w * coarse_e[cd + 2];
-                }
-                if !self.constrained[fi * 3] {
-                    dst[0] += dx;
-                }
-                if !self.constrained[fi * 3 + 1] {
-                    dst[1] += dy;
-                }
-                if !self.constrained[fi * 3 + 2] {
-                    dst[2] += dz;
-                }
-            });
+        fine_u.par_chunks_mut(3).enumerate().for_each(|(fi, dst)| {
+            let (mut dx, mut dy, mut dz) = (0.0f32, 0.0f32, 0.0f32);
+            for &(cid, w) in &self.prolong_from_coarse[fi] {
+                let cd = cid as usize * 3;
+                dx += w * coarse_e[cd];
+                dy += w * coarse_e[cd + 1];
+                dz += w * coarse_e[cd + 2];
+            }
+            if !self.constrained[fi * 3] {
+                dst[0] += dx;
+            }
+            if !self.constrained[fi * 3 + 1] {
+                dst[1] += dy;
+            }
+            if !self.constrained[fi * 3 + 2] {
+                dst[2] += dz;
+            }
+        });
     }
 }
 
@@ -544,6 +569,56 @@ pub(crate) struct SolidHierarchy {
     pub rhs: Vec<f32>,
     pub u_dirichlet: Vec<f32>,
     pub elem_region_tags: Vec<u16>,
+    /// Tagged boundary area [m^2] attached to active elements, per region id, at this `h`.
+    pub region_areas: HashMap<u16, f64>,
+    /// Surface area [m^2] per region id that the pressure/traction assembly applied: the sum of
+    /// `h^2 * (n . e_face)` over the exposed element faces of the region, each counted once.
+    pub load_areas: HashMap<u16, f64>,
+    /// Why the coarsest level is not solved exactly (`None` = exact `f64` Cholesky is in use).
+    pub coarse_fallback_reason: Option<String>,
+    /// Set when a factorised coarse Cholesky solve failed at run time and Jacobi was used instead.
+    pub coarse_solve_failed: AtomicBool,
+}
+
+/// A pressure/traction region must have at least this share of its tagged cut-surface area
+/// under exposed element faces, otherwise most of it sits on walls thinner than the grid can
+/// represent and the solve is refused.
+pub const MIN_LOAD_AREA_COVERAGE: f64 = 0.5;
+
+/// The six element faces as `(axis, outward sign)`.
+const ELEMENT_FACES: [(usize, i32); 6] = [(0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1)];
+
+/// Voxel slot at offset `(ox, oy, oz)` (each in `-1..=1`) from slot `gi`, across brick borders.
+fn neighbor_voxel(grid: &BrickGrid, gi: usize, ox: i32, oy: i32, oz: i32) -> Option<usize> {
+    let bid = gi / BRICK_VOL;
+    let li = gi % BRICK_VOL;
+    let mut l = [
+        (li & 7) as i32 + ox,
+        ((li >> 3) & 7) as i32 + oy,
+        (li >> 6) as i32 + oz,
+    ];
+    let mut d = [1usize; 3];
+    for a in 0..3 {
+        if l[a] < 0 {
+            d[a] = 0;
+            l[a] += 8;
+        } else if l[a] >= 8 {
+            d[a] = 2;
+            l[a] -= 8;
+        }
+    }
+    let nb = grid.brick_adj[bid][d[2] * 9 + d[1] * 3 + d[0]];
+    (nb != blocks_grid::EMPTY_BRICK)
+        .then(|| nb as usize * BRICK_VOL + l[0] as usize + 8 * (l[1] as usize + 8 * l[2] as usize))
+}
+
+/// Outcome of the outer PCG loop.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PcgOutcome {
+    pub iterations: usize,
+    pub relative_residual: f64,
+    /// `true` when the supplied initial guess had the right length, was finite and was used.
+    pub warm_start_used: bool,
 }
 
 impl SolidHierarchy {
@@ -589,9 +664,27 @@ impl SolidHierarchy {
                 let mut ny = ly + oy;
                 let mut nz = lz + oz;
                 let (mut dx, mut dy, mut dz) = (1usize, 1usize, 1usize);
-                if nx < 0 { dx = 0; nx += 8; } else if nx >= 8 { dx = 2; nx -= 8; }
-                if ny < 0 { dy = 0; ny += 8; } else if ny >= 8 { dy = 2; ny -= 8; }
-                if nz < 0 { dz = 0; nz += 8; } else if nz >= 8 { dz = 2; nz -= 8; }
+                if nx < 0 {
+                    dx = 0;
+                    nx += 8;
+                } else if nx >= 8 {
+                    dx = 2;
+                    nx -= 8;
+                }
+                if ny < 0 {
+                    dy = 0;
+                    ny += 8;
+                } else if ny >= 8 {
+                    dy = 2;
+                    ny -= 8;
+                }
+                if nz < 0 {
+                    dz = 0;
+                    nz += 8;
+                } else if nz >= 8 {
+                    dz = 2;
+                    nz -= 8;
+                }
                 let nb = grid.brick_adj[bid][dz * 9 + dy * 3 + dx];
                 if nb != blocks_grid::EMPTY_BRICK {
                     let ngi = nb as usize * BRICK_VOL
@@ -614,6 +707,73 @@ impl SolidHierarchy {
                             *region_areas.entry(rid).or_insert(0.0) += area;
                         }
                     }
+                }
+            }
+        }
+
+        // Area-conservative surface loads (N-11). The discrete body is the set of active
+        // elements; its boundary is the set of element faces with no active element behind
+        // them, and each such face belongs to exactly one region (the tag of the cut voxel it
+        // looks into, or of its own voxel when the surface passes through that). Summing over
+        // those faces is the discrete divergence theorem: `sum h^2 e_face` is the region's
+        // exact vector area and `sum h^2 (n . e_face)` its scalar area, on oblique and curved
+        // faces alike, with every face counted once and the load placed on the body the solver
+        // actually has (no spurious moment from area lumped onto a neighbour). `elem_faces`
+        // above deliberately lets an element see every touching region (needed for supports)
+        // and so counts some areas twice and drops others; it is not used here.
+        let needs_surface_loads = problem.bcs.iter().any(|bc| {
+            matches!(
+                bc,
+                StructuralBc::Pressure { .. } | StructuralBc::Traction { .. }
+            )
+        });
+        // Per element: (region id, face index into `ELEMENT_FACES`, `n . e_face`).
+        let mut elem_loads: Vec<Vec<(u16, u8, f64)>> = Vec::new();
+        let mut load_areas: HashMap<u16, f64> = HashMap::new();
+        if needs_surface_loads {
+            elem_loads = vec![Vec::new(); fine.colored_nodes.len()];
+            let mut is_active = vec![false; grid.total_voxel_slots()];
+            for &gi in &fine.colored_voxel_idx {
+                is_active[gi] = true;
+            }
+            let tagged_cut = |gi: usize| {
+                (unpack_cell_class(grid.flags_region[gi]) == CELL_CUT_BOUNDARY
+                    && grid.surf_area[gi] > 0.0)
+                    .then(|| {
+                        (
+                            unpack_region_id(grid.flags_region[gi]),
+                            unpack_oct_normal(grid.surf_normal_oct[gi]),
+                        )
+                    })
+            };
+            let h2 = grid.voxel_size as f64 * grid.voxel_size as f64;
+            for (e, &gi) in fine.colored_voxel_idx.iter().enumerate() {
+                for (f, &(axis, sign)) in ELEMENT_FACES.iter().enumerate() {
+                    let mut o = [0i32; 3];
+                    o[axis] = sign;
+                    let beyond = neighbor_voxel(grid, gi, o[0], o[1], o[2]);
+                    if beyond.is_some_and(|ngi| is_active[ngi]) {
+                        continue;
+                    }
+                    // The surface this face stands in for: the tagged cut voxel it looks into,
+                    // else the element's own tagged cut voxel.
+                    let Some((rid, n)) = beyond
+                        .and_then(tagged_cut)
+                        .filter(|&(rid, _)| rid != 0)
+                        .or_else(|| tagged_cut(gi).filter(|&(rid, _)| rid != 0))
+                    else {
+                        continue;
+                    };
+                    // `n` is the normal of the voxel that owns the tag. (Averaging it with the
+                    // normal across the face would remove a bias of about h / 4r in the scalar
+                    // area of a curved face, but blends in the neighbouring face at every edge
+                    // of a flat one, which is the commoner and larger error.)
+                    let along = sign as f64 * n[axis] as f64;
+                    if along.is_nan() || along <= 1e-3 {
+                        continue;
+                    }
+                    elem_loads[e].push((rid, f as u8, along));
+                    *load_areas.entry(rid).or_insert(0.0) += h2 * along;
                 }
             }
         }
@@ -693,8 +853,11 @@ impl SolidHierarchy {
                         StructuralBc::Force { region_id, force_n }
                             if rid == region_id && area > 0.0 =>
                         {
-                            let total_a =
-                                region_areas.get(&region_id).copied().unwrap_or(area).max(1e-18);
+                            let total_a = region_areas
+                                .get(&region_id)
+                                .copied()
+                                .unwrap_or(area)
+                                .max(1e-18);
                             let frac = area / total_a;
                             let mut face_nodes = [0usize; 8];
                             let mut cnt = 0usize;
@@ -717,57 +880,44 @@ impl SolidHierarchy {
                                 rhs[d + 2] += nodal_f[2];
                             }
                         }
-                        StructuralBc::Pressure {
-                            region_id,
-                            pressure_pa,
-                        } if rid == region_id && area > 0.0 => {
-                            let mut face_nodes = [0usize; 8];
-                            let mut cnt = 0usize;
-                            for ln in 0..8 {
-                                if should_clamp_corner(1.0, normal, ln) {
-                                    face_nodes[cnt] = nodes[ln] as usize;
-                                    cnt += 1;
-                                }
-                            }
-                            let inv_cnt = 1.0 / (cnt.max(1) as f64);
-                            let nodal_f = [
-                                (-pressure_pa * area * normal[0] as f64 * inv_cnt) as f32,
-                                (-pressure_pa * area * normal[1] as f64 * inv_cnt) as f32,
-                                (-pressure_pa * area * normal[2] as f64 * inv_cnt) as f32,
-                            ];
-                            for &nid in &face_nodes[..cnt] {
-                                let d = nid * 3;
-                                rhs[d] += nodal_f[0];
-                                rhs[d + 1] += nodal_f[1];
-                                rhs[d + 2] += nodal_f[2];
-                            }
-                        }
-                        StructuralBc::Traction {
-                            region_id,
-                            traction_pa,
-                        } if rid == region_id && area > 0.0 => {
-                            let mut face_nodes = [0usize; 8];
-                            let mut cnt = 0usize;
-                            for ln in 0..8 {
-                                if should_clamp_corner(1.0, normal, ln) {
-                                    face_nodes[cnt] = nodes[ln] as usize;
-                                    cnt += 1;
-                                }
-                            }
-                            let inv_cnt = 1.0 / (cnt.max(1) as f64);
-                            let nodal_f = [
-                                (traction_pa[0] * area * inv_cnt) as f32,
-                                (traction_pa[1] * area * inv_cnt) as f32,
-                                (traction_pa[2] * area * inv_cnt) as f32,
-                            ];
-                            for &nid in &face_nodes[..cnt] {
-                                let d = nid * 3;
-                                rhs[d] += nodal_f[0];
-                                rhs[d + 1] += nodal_f[1];
-                                rhs[d + 2] += nodal_f[2];
-                            }
-                        }
                         _ => {}
+                    }
+                }
+            }
+
+            // Pressure and traction on the element's exposed faces (see `elem_loads`).
+            if let Some(loads) = elem_loads.get(e) {
+                let face_area = h * h;
+                for &(rid, f, along) in loads {
+                    let (axis, sign) = ELEMENT_FACES[f as usize];
+                    for bc in &problem.bcs {
+                        let force = match *bc {
+                            StructuralBc::Pressure {
+                                region_id,
+                                pressure_pa,
+                            } if rid == region_id => {
+                                let mut v = [0.0f64; 3];
+                                v[axis] = -pressure_pa * face_area * sign as f64;
+                                v
+                            }
+                            StructuralBc::Traction {
+                                region_id,
+                                traction_pa,
+                            } if rid == region_id => [
+                                traction_pa[0] * face_area * along,
+                                traction_pa[1] * face_area * along,
+                                traction_pa[2] * face_area * along,
+                            ],
+                            _ => continue,
+                        };
+                        for ln in 0..8 {
+                            if NODE_COORDS[ln][axis] * sign as f64 > 0.0 {
+                                let d = nodes[ln] as usize * 3;
+                                rhs[d] += (0.25 * force[0]) as f32;
+                                rhs[d + 1] += (0.25 * force[1]) as f32;
+                                rhs[d + 2] += (0.25 * force[2]) as f32;
+                            }
+                        }
                     }
                 }
             }
@@ -799,7 +949,8 @@ impl SolidHierarchy {
                 None => break,
             }
         }
-        let coarse_chol = levels.last().unwrap().build_coarse_cholesky();
+        let (coarse_chol, coarse_fallback_reason) =
+            levels.last().unwrap().build_coarse_cholesky_reported();
 
         Ok(Self {
             levels,
@@ -807,7 +958,131 @@ impl SolidHierarchy {
             rhs,
             u_dirichlet,
             elem_region_tags: active_tag,
+            region_areas,
+            load_areas,
+            coarse_fallback_reason,
+            coarse_solve_failed: AtomicBool::new(false),
         })
+    }
+
+    /// Flag describing a degraded coarse solve, if any (N-18: never degrade silently).
+    pub fn coarse_fallback_flag(&self) -> Option<PhysicsFlag> {
+        let runtime_failed = self.coarse_solve_failed.load(Ordering::Relaxed);
+        let reason = match (&self.coarse_fallback_reason, runtime_failed) {
+            (Some(r), _) => r.clone(),
+            (None, true) => "coarse Cholesky back-substitution failed at run time".to_string(),
+            (None, false) => return None,
+        };
+        Some(PhysicsFlag::warning(
+            "coarse_solver_fallback",
+            format!(
+                "Coarsest multigrid level ({} DOFs) is smoothed with 25 Jacobi sweeps instead of an exact solve: {reason}. Convergence is slower and may stall.",
+                self.levels.last().map_or(0, |l| l.num_nodes * 3)
+            ),
+        ))
+    }
+
+    /// Pre-solve well-posedness checks (N-4). Fails with `BlocksError::IllPosed` when:
+    /// - a boundary condition names a region with zero tagged area on active elements at this `h`;
+    /// - no Dirichlet constraint was applied, or the applied constraints leave a rigid-body
+    ///   mode (translation or rotation) of the model unrestrained;
+    /// - `require_load` and the assembled load vector plus prescribed displacements are all zero.
+    ///
+    /// Limitation: rigid-body restraint is checked for the model as a whole, not per connected
+    /// component; a disconnected floating piece surfaces as a non-converged (escalated) solve.
+    pub fn ensure_well_posed(
+        &self,
+        grid: &BrickGrid,
+        problem: &StructuralProblem,
+        require_load: bool,
+    ) -> Result<()> {
+        let region_name = |rid: u16| -> String {
+            grid.regions
+                .iter()
+                .find(|r| r.id == rid)
+                .map(|r| format!("'{}' (id {rid})", r.name))
+                .unwrap_or_else(|| format!("id {rid}"))
+        };
+        for bc in &problem.bcs {
+            let (kind, rid) = match *bc {
+                StructuralBc::Fixed { region_id } => ("fixed", region_id),
+                StructuralBc::Displacement {
+                    region_id,
+                    ux,
+                    uy,
+                    uz,
+                } => {
+                    if ux.is_none() && uy.is_none() && uz.is_none() {
+                        return Err(BlocksError::IllPosed(format!(
+                            "displacement on region {} constrains no axis",
+                            region_name(region_id)
+                        )));
+                    }
+                    ("displacement", region_id)
+                }
+                StructuralBc::Symmetry {
+                    region_id,
+                    normal_axis,
+                } => {
+                    if normal_axis >= 3 {
+                        return Err(BlocksError::InvalidParameter(format!(
+                            "symmetry normal_axis {normal_axis} must be 0, 1 or 2"
+                        )));
+                    }
+                    ("symmetry", region_id)
+                }
+                StructuralBc::Force { region_id, .. } => ("force", region_id),
+                StructuralBc::Pressure { region_id, .. } => ("pressure", region_id),
+                StructuralBc::Traction { region_id, .. } => ("traction", region_id),
+                StructuralBc::Gravity { .. } => continue,
+            };
+            if matches!(
+                bc,
+                StructuralBc::Pressure { .. } | StructuralBc::Traction { .. }
+            ) {
+                let applied = self.load_areas.get(&rid).copied().unwrap_or(0.0);
+                let tagged = grid.region_surface_area(rid);
+                if tagged > 0.0 && (applied.is_nan() || applied < MIN_LOAD_AREA_COVERAGE * tagged) {
+                    return Err(BlocksError::IllPosed(format!(
+                        "{kind} on region {}: only {:.0}% of its surface ({applied:.4e} of {tagged:.4e} m^2) has a solid element under it at voxel size {:.4e} m, so the load cannot be applied in full; refine the grid",
+                        region_name(rid),
+                        100.0 * applied / tagged,
+                        grid.voxel_size
+                    )));
+                }
+            }
+            let area = self.region_areas.get(&rid).copied().unwrap_or(0.0);
+            if area.is_nan() || area <= 0.0 {
+                return Err(BlocksError::IllPosed(format!(
+                    "{kind} boundary condition targets region {} which resolves to zero tagged surface voxels at voxel size {:.4e} m; refine the grid or fix the selection",
+                    region_name(rid),
+                    grid.voxel_size
+                )));
+            }
+        }
+
+        let fine = &self.levels[0];
+        if !fine.constrained.iter().any(|&c| c) {
+            return Err(BlocksError::IllPosed(
+                "structural model has no displacement constraint (fixed/displacement/symmetry); the stiffness matrix is singular".into(),
+            ));
+        }
+        if let Some(mode) = unrestrained_rigid_mode(fine) {
+            return Err(BlocksError::IllPosed(format!(
+                "the displacement constraints leave a rigid-body mode free ({mode}); add supports so the body cannot translate or rotate"
+            )));
+        }
+        if require_load
+            && !self.rhs.iter().any(|&v| v != 0.0)
+            && !self.u_dirichlet.iter().any(|&v| v != 0.0)
+        {
+            return Err(BlocksError::IllPosed(
+                "the assembled load vector is zero and no non-zero displacement is prescribed; nothing loads the model".into(),
+            ));
+        }
+        ensure_finite_f32("structural load vector", &self.rhs)?;
+        ensure_finite_f32("prescribed displacements", &self.u_dirichlet)?;
+        Ok(())
     }
 
     /// Rebuild coarse GMG levels & Cholesky factorization after modifying fine-level constraints
@@ -823,7 +1098,9 @@ impl SolidHierarchy {
                 None => break,
             }
         }
-        self.coarse_chol = self.levels.last().unwrap().build_coarse_cholesky();
+        let (chol, reason) = self.levels.last().unwrap().build_coarse_cholesky_reported();
+        self.coarse_chol = chol;
+        self.coarse_fallback_reason = reason;
     }
 
     /// Recursive symmetric GMG V-cycle (`z = M^-1 * r`) starting at `lv`.
@@ -835,12 +1112,15 @@ impl SolidHierarchy {
         if lv + 1 == self.levels.len() {
             if let Some(chol) = &self.coarse_chol {
                 let r64: Vec<f64> = r.iter().map(|&v| v as f64).collect();
-                if let Ok(x64) = chol.solve(&r64) {
-                    return x64
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| if level.constrained[i] { 0.0 } else { v as f32 })
-                        .collect();
+                match chol.solve(&r64) {
+                    Ok(x64) if x64.iter().all(|v| v.is_finite()) => {
+                        return x64
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| if level.constrained[i] { 0.0 } else { v as f32 })
+                            .collect();
+                    }
+                    _ => self.coarse_solve_failed.store(true, Ordering::Relaxed),
                 }
             }
             let mut u = vec![0.0f32; n_dofs];
@@ -887,17 +1167,24 @@ impl SolidHierarchy {
         rel_tol: f64,
         max_iters: usize,
         gpu_op: Option<&SolidGpuOperator<'_>>,
-    ) -> Result<(Vec<f32>, usize, f64)> {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<f32>, PcgOutcome)> {
         let fine = &self.levels[0];
         let n_dofs = fine.num_nodes * 3;
+        ensure_finite_f32("PCG right-hand side", rhs_in)?;
         let rhs64: Vec<f64> = rhs_in.iter().map(|&v| v as f64).collect();
-        let mut x: Vec<f64> = match initial_guess {
-            Some(g) if g.len() == n_dofs => g
+        // A warm guess is used only when it matches this system and is finite; otherwise it is
+        // discarded and the caller is told so (`warm_start_used = false`).
+        let usable_guess =
+            initial_guess.filter(|g| g.len() == n_dofs && g.iter().all(|v| v.is_finite()));
+        let warm_start_used = usable_guess.is_some();
+        let mut x: Vec<f64> = match usable_guess {
+            Some(g) => g
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| if fine.constrained[i] { 0.0 } else { v as f64 })
                 .collect(),
-            _ => vec![0.0f64; n_dofs],
+            None => vec![0.0f64; n_dofs],
         };
 
         let apply_fine = |u_vec: &[f64], out: &mut [f64]| -> Result<()> {
@@ -929,18 +1216,30 @@ impl SolidHierarchy {
         let mut rel_res = dot64(&r, &r).sqrt() / rhs_norm;
         let mut iters = 0usize;
 
-        if rel_res > rel_tol {
+        if is_unconverged(rel_res, rel_tol) {
             let r32: Vec<f32> = r.iter().map(|&v| v as f32).collect();
-            let mut z: Vec<f64> = self.v_cycle(0, &r32).into_iter().map(|v| v as f64).collect();
+            let mut z: Vec<f64> = self
+                .v_cycle(0, &r32)
+                .into_iter()
+                .map(|v| v as f64)
+                .collect();
             let mut p = z.clone();
             let mut rz = dot64(&r, &z);
             let mut ap = vec![0.0f64; n_dofs];
 
             for iter in 1..=max_iters {
+                check_cancelled(cancel, "structural PCG iteration")?;
                 iters = iter;
                 apply_fine(&p, &mut ap)?;
                 let pap = dot64(&p, &ap);
-                if pap <= 1e-30 || !pap.is_finite() {
+                if !pap.is_finite() || !rz.is_finite() {
+                    return Err(BlocksError::NonFiniteResult(format!(
+                        "structural PCG broke down at iteration {iter}: p'Ap = {pap}, r'z = {rz}"
+                    )));
+                }
+                if pap <= 1e-30 {
+                    // Loss of positive-definiteness / exhausted Krylov space: stop and let the
+                    // caller see the (unconverged) residual.
                     break;
                 }
                 let alpha = rz / pap;
@@ -951,11 +1250,20 @@ impl SolidHierarchy {
                     *ri -= alpha * api;
                 });
                 rel_res = dot64(&r, &r).sqrt() / rhs_norm;
-                if rel_res <= rel_tol {
+                if !rel_res.is_finite() {
+                    return Err(BlocksError::NonFiniteResult(format!(
+                        "structural PCG residual became {rel_res} at iteration {iter}"
+                    )));
+                }
+                if is_converged(rel_res, rel_tol) {
                     break;
                 }
                 let r32: Vec<f32> = r.iter().map(|&v| v as f32).collect();
-                z = self.v_cycle(0, &r32).into_iter().map(|v| v as f64).collect();
+                z = self
+                    .v_cycle(0, &r32)
+                    .into_iter()
+                    .map(|v| v as f64)
+                    .collect();
                 let rz_new = dot64(&r, &z);
                 if rz.abs() < 1e-30 {
                     break;
@@ -967,8 +1275,108 @@ impl SolidHierarchy {
                 rz = rz_new;
             }
         }
-        Ok((x.into_iter().map(|v| v as f32).collect(), iters, rel_res))
+        let x32: Vec<f32> = x.into_iter().map(|v| v as f32).collect();
+        ensure_finite_f32("structural displacement solution", &x32)?;
+        ensure_finite_scalar("structural relative residual", rel_res)?;
+        Ok((
+            x32,
+            PcgOutcome {
+                iterations: iters,
+                relative_residual: rel_res,
+                warm_start_used,
+            },
+        ))
     }
+}
+
+/// Returns a description of a rigid-body mode left free by the constrained DOFs of `level`,
+/// or `None` when all six (three translations, three rotations) are restrained.
+///
+/// Each constrained DOF (axis `a` at position `x`) restrains the rigid motion `t + w × x` along
+/// `e_a`, i.e. contributes the 6-vector `g = [e_a, x × e_a]`. The modes are all restrained iff
+/// `G = Σ g gᵀ` has full rank 6.
+fn unrestrained_rigid_mode(level: &SolidGmgLevel) -> Option<&'static str> {
+    if level.num_nodes == 0 {
+        return Some("no nodes");
+    }
+    // Centre and scale coordinates so translations and rotations are comparable in magnitude.
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for nc in &level.node_coords {
+        for a in 0..3 {
+            lo[a] = lo[a].min(nc[a] as f64);
+            hi[a] = hi[a].max(nc[a] as f64);
+        }
+    }
+    let centre = [
+        0.5 * (lo[0] + hi[0]),
+        0.5 * (lo[1] + hi[1]),
+        0.5 * (lo[2] + hi[2]),
+    ];
+    let scale = (hi[0] - lo[0])
+        .max(hi[1] - lo[1])
+        .max(hi[2] - lo[2])
+        .max(1.0);
+
+    let mut g = [0.0f64; 36];
+    let mut n_constrained = 0usize;
+    for (nid, nc) in level.node_coords.iter().enumerate() {
+        let x = [
+            (nc[0] as f64 - centre[0]) / scale,
+            (nc[1] as f64 - centre[1]) / scale,
+            (nc[2] as f64 - centre[2]) / scale,
+        ];
+        for a in 0..3 {
+            if !level.constrained[nid * 3 + a] {
+                continue;
+            }
+            n_constrained += 1;
+            let mut v = [0.0f64; 6];
+            v[a] = 1.0;
+            // (w × x)·e_a = w·(x × e_a)
+            let b = (a + 1) % 3;
+            let c = (a + 2) % 3;
+            v[3 + b] = x[c];
+            v[3 + c] = -x[b];
+            for i in 0..6 {
+                for j in 0..6 {
+                    g[i * 6 + j] += v[i] * v[j];
+                }
+            }
+        }
+    }
+    if n_constrained == 0 {
+        return Some("no constrained DOF");
+    }
+    let (eigs, q) = crate::modal::symmetric_jacobi_eigen(6, &g);
+    let max_eig = eigs.iter().cloned().fold(0.0f64, f64::max);
+    let (min_idx, min_eig) = eigs
+        .iter()
+        .cloned()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    if min_eig > 1e-9 * max_eig.max(1e-300) {
+        return None;
+    }
+    // Describe the free mode by its dominant component.
+    let mut dom = 0usize;
+    let mut dom_val = 0.0f64;
+    for i in 0..6 {
+        let v = q[i * 6 + min_idx].abs();
+        if v > dom_val {
+            dom_val = v;
+            dom = i;
+        }
+    }
+    Some(match dom {
+        0 => "translation along X",
+        1 => "translation along Y",
+        2 => "translation along Z",
+        3 => "rotation about X",
+        4 => "rotation about Y",
+        _ => "rotation about Z",
+    })
 }
 
 /// Outward-face corner clamping rule for cut voxels: keeps the Dirichlet support within `0.5 h`
@@ -996,14 +1404,114 @@ pub struct StructuralResult {
     pub element_stresses: Vec<ElementStress>,
     /// SPR-smoothed peak von Mises stress [Pa] (filters staircase corner artifacts!).
     pub peak_von_mises_pa: f64,
-    /// Minimum safety factor against yield (`yield / peak_von_mises`), if yield strength is known.
+    /// Minimum safety factor against yield (`yield / peak_von_mises`), if yield strength is known
+    /// and the model is actually stressed (`None` rather than infinity for an unstressed model).
     pub min_safety_factor: Option<f64>,
     /// Top-K stress hotspots mapped back to world space and nearest `FeatureRegion` / Sprint `EntityRef`.
     pub hotspots: Vec<Hotspot>,
     pub iterations: usize,
     pub relative_residual: f64,
+    /// `true` only when `relative_residual <= relative_tolerance` (NaN-safe).
+    pub converged: bool,
+    /// `true` only when the caller's initial guess was actually used to start the iteration.
+    pub warm_start_used: bool,
+    /// `true` when the coarsest multigrid level could not be solved exactly (see the
+    /// `coarse_solver_fallback` flag in `confidence`).
+    pub coarse_solver_fallback: bool,
     pub solve_time_ms: f64,
     pub confidence: ConfidenceReport,
+}
+
+/// Shared structural post-check and `ConfidenceReport` assembly for the GMG and AgFEM paths.
+/// Every scalar is checked finite; the grade is derived from the evidence, never asserted.
+pub(crate) struct StructuralEvidence<'a> {
+    pub grid: &'a BrickGrid,
+    pub problem: &'a StructuralProblem,
+    pub active_elements: usize,
+    pub max_disp: f64,
+    pub peak_vm_pa: f64,
+    pub iterations: usize,
+    pub relative_residual: f64,
+    pub tolerance: f64,
+    pub coarse_fallback: Option<PhysicsFlag>,
+    pub solver_label: &'a str,
+}
+
+impl StructuralEvidence<'_> {
+    pub fn into_report(self) -> Result<(ConfidenceReport, bool, Option<f64>)> {
+        let max_disp = ensure_finite_scalar("max displacement", self.max_disp)?;
+        let peak_vm_pa = ensure_finite_scalar("peak von Mises stress", self.peak_vm_pa)?;
+        ensure_finite_scalar("relative residual", self.relative_residual)?;
+        let converged = is_converged(self.relative_residual, self.tolerance);
+
+        let mut flags = Vec::new();
+        if !converged {
+            flags.push(PhysicsFlag::error(
+                "structural_unconverged",
+                format!(
+                    "{} stopped at rel_res={:.2e} (tolerance {:.1e}) after {} iterations; displacements and stresses are not a solution of the model.",
+                    self.solver_label, self.relative_residual, self.tolerance, self.iterations
+                ),
+            ));
+        }
+        if let Some(f) = self.coarse_fallback {
+            flags.push(f);
+        }
+        let min_safety_factor = self
+            .problem
+            .yield_strength_pa
+            .filter(|_| peak_vm_pa > 1.0)
+            .map(|sy| sy / peak_vm_pa);
+        if let Some(sy) = self.problem.yield_strength_pa {
+            if peak_vm_pa > sy {
+                flags.push(PhysicsFlag::error(
+                    "yield_exceeded",
+                    format!(
+                        "Peak von Mises ({:.1} MPa) exceeds yield ({:.1} MPa); linear elasticity no longer applies (needs a plasticity / local fillet check in a full-fidelity solver).",
+                        peak_vm_pa * 1e-6,
+                        sy * 1e-6
+                    ),
+                ));
+            } else if peak_vm_pa > 0.8 * sy {
+                flags.push(PhysicsFlag::warning(
+                    "near_yield",
+                    format!(
+                        "Peak von Mises ({:.1} MPa) is {:.0}% of yield ({:.1} MPa); verify the local stress concentration.",
+                        peak_vm_pa * 1e-6,
+                        (peak_vm_pa / sy) * 100.0,
+                        sy * 1e-6
+                    ),
+                ));
+            }
+        }
+        let g = self.grid;
+        let char_len = (g.brick_dims[0].max(g.brick_dims[1]).max(g.brick_dims[2])
+            * BRICK_DIM as u32) as f64
+            * g.voxel_size as f64;
+        if char_len > 0.0 && max_disp / char_len > 0.05 {
+            flags.push(PhysicsFlag::warning(
+                "large_deflection",
+                format!(
+                    "Max deflection ({:.2} mm) exceeds 5% of part length; geometric nonlinearity likely (needs a large-displacement full-fidelity solve).",
+                    max_disp * 1e3
+                ),
+            ));
+        }
+
+        let confidence = ConfidenceReport::from_evidence(
+            // No discretisation-error estimate is available from a single-grid solve; the
+            // two-level estimate is attached by `crate::estimate::attach_two_level_estimate`.
+            EstimatedUncertainty::not_estimated(),
+            g.resolution_report(self.active_elements),
+            flags,
+            vec![
+                "plasticity".into(),
+                "geometric_nonlinearity".into(),
+                "contact".into(),
+            ],
+        );
+        Ok((confidence, converged, min_safety_factor))
+    }
 }
 
 pub struct StructuralSolver;
@@ -1016,27 +1524,45 @@ impl StructuralSolver {
         initial_guess: Option<&[f32]>,
         gpu: Option<&WgpuBackend>,
     ) -> Result<StructuralResult> {
+        Self::solve_cancellable(grid, problem, initial_guess, gpu, None)
+    }
+
+    /// [`Self::solve`] with cooperative cancellation, polled once per PCG iteration.
+    /// A cancelled solve returns `BlocksError::Cancelled` and no partial result.
+    pub fn solve_cancellable(
+        grid: &BrickGrid,
+        problem: &StructuralProblem,
+        initial_guess: Option<&[f32]>,
+        gpu: Option<&WgpuBackend>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<StructuralResult> {
         let t0 = Instant::now();
+        problem.validate()?;
+        check_cancelled(cancel, "before structural assembly")?;
         let hier = SolidHierarchy::build(grid, problem)?;
+        hier.ensure_well_posed(grid, problem, true)?;
         let fine = &hier.levels[0];
 
-        let gpu_op = gpu.map(|g| {
-            SolidGpuOperator::new(
-                g,
-                fine.num_nodes * 3,
-                &fine.elem_ref.k_condensed_f64,
-                &fine.colored_nodes,
-                &fine.colored_scales,
-                fine.color_ranges,
-            )
-        });
+        let gpu_op = gpu
+            .map(|g| {
+                SolidGpuOperator::new(
+                    g,
+                    fine.num_nodes * 3,
+                    &fine.elem_ref.k_condensed_f64,
+                    &fine.colored_nodes,
+                    &fine.colored_scales,
+                    fine.color_ranges,
+                )
+            })
+            .transpose()?;
 
-        let (mut u, iters, rel_res) = hier.solve_pcg(
+        let (mut u, outcome) = hier.solve_pcg(
             &hier.rhs,
             initial_guess,
             problem.relative_tolerance,
             problem.max_iterations,
             gpu_op.as_ref(),
+            cancel,
         )?;
 
         // Restore nonzero prescribed Dirichlet displacements
@@ -1045,12 +1571,11 @@ impl StructuralSolver {
                 u[i] = hier.u_dirichlet[i];
             }
         }
+        ensure_finite_f32("structural displacement field", &u)?;
 
         let max_disp = u
             .par_chunks_exact(3)
-            .map(|c| {
-                ((c[0] as f64).powi(2) + (c[1] as f64).powi(2) + (c[2] as f64).powi(2)).sqrt()
-            })
+            .map(|c| ((c[0] as f64).powi(2) + (c[1] as f64).powi(2) + (c[2] as f64).powi(2)).sqrt())
             .reduce(|| 0.0f64, f64::max);
 
         // Recover C3D8I stresses + SPR staircase-filtered peak von Mises + EntityRef hotspots!
@@ -1061,124 +1586,23 @@ impl StructuralSolver {
             &u,
             problem.top_k_hotspots,
         );
+        ensure_finite_stresses(&element_stresses)?;
 
-        let min_safety_factor = problem.yield_strength_pa.map(|sy| {
-            if peak_vm_pa > 1.0 {
-                sy / peak_vm_pa
-            } else {
-                f64::INFINITY
-            }
-        });
-
-        // Free 2-level GMG Richardson displacement uncertainty estimate (when >= 2 levels exist)
-        let disp_uncert_pct = if hier.levels.len() >= 2 && max_disp > 1e-12 {
-            let r_coarse = fine.restrict_residual_to(&hier.rhs, hier.levels[1].num_nodes);
-            let u_coarse = hier.v_cycle(1, &r_coarse);
-            let mut u_prol = vec![0.0f32; u.len()];
-            fine.prolongate_add_from(&u_coarse, &mut u_prol);
-            let max_prol = u_prol
-                .chunks_exact(3)
-                .map(|c| {
-                    ((c[0] as f64).powi(2) + (c[1] as f64).powi(2) + (c[2] as f64).powi(2)).sqrt()
-                })
-                .fold(0.0f64, f64::max);
-            Some((((max_disp - max_prol).abs() / max_disp) * 100.0).min(100.0) as f32)
-        } else {
-            None
-        };
-
-        // Build Honest ±20% ConfidenceReport!
-        let mut flags = Vec::new();
-        let mut escalate = false;
-        let mut esc_reasons = Vec::new();
-
-        if rel_res > problem.relative_tolerance {
-            flags.push(PhysicsFlag {
-                code: "structural_unconverged".into(),
-                severity: FlagSeverity::Warning,
-                message: format!(
-                    "PCG-GMG stopped at rel_res={rel_res:.2e} after {iters} iterations."
-                ),
-            });
+        let coarse_fallback = hier.coarse_fallback_flag();
+        let coarse_solver_fallback = coarse_fallback.is_some();
+        let (confidence, converged, min_safety_factor) = StructuralEvidence {
+            grid,
+            problem,
+            active_elements: fine.colored_nodes.len(),
+            max_disp,
+            peak_vm_pa,
+            iterations: outcome.iterations,
+            relative_residual: outcome.relative_residual,
+            tolerance: problem.relative_tolerance,
+            coarse_fallback,
+            solver_label: "PCG-GMG",
         }
-        if let Some(sy) = problem.yield_strength_pa {
-            if peak_vm_pa > sy {
-                escalate = true;
-                esc_reasons.push("yield exceeded (needs Puzzle plasticity/fillet check)");
-                flags.push(PhysicsFlag {
-                    code: "yield_exceeded".into(),
-                    severity: FlagSeverity::Error,
-                    message: format!(
-                        "Peak SPR von Mises ({:.1} MPa) exceeds yield ({:.1} MPa).",
-                        peak_vm_pa * 1e-6,
-                        sy * 1e-6
-                    ),
-                });
-            } else if peak_vm_pa > 0.8 * sy {
-                escalate = true;
-                esc_reasons.push("within 20% of yield — verify local stress concentration in Puzzle");
-                flags.push(PhysicsFlag {
-                    code: "near_yield".into(),
-                    severity: FlagSeverity::Warning,
-                    message: format!(
-                        "Peak SPR von Mises ({:.1} MPa) is {:.0}% of yield ({:.1} MPa).",
-                        peak_vm_pa * 1e-6,
-                        (peak_vm_pa / sy) * 100.0,
-                        sy * 1e-6
-                    ),
-                });
-            }
-        }
-        let char_len = (grid.brick_dims[0].max(grid.brick_dims[1]).max(grid.brick_dims[2])
-            * BRICK_DIM as u32) as f64
-            * grid.voxel_size as f64;
-        if char_len > 0.0 && max_disp / char_len > 0.05 {
-            escalate = true;
-            esc_reasons.push("large deflection > 5% L (needs Puzzle NLGEOM)");
-            flags.push(PhysicsFlag {
-                code: "large_deflection".into(),
-                severity: FlagSeverity::Warning,
-                message: format!(
-                    "Max deflection ({:.2} mm) exceeds 5% of part length; geometric nonlinearity likely.",
-                    max_disp * 1e3
-                ),
-            });
-        }
-
-        let grade = if flags.iter().any(|f| f.severity == FlagSeverity::Error) {
-            ConfidenceGrade::LowConfidenceEscalate
-        } else if rel_res <= problem.relative_tolerance {
-            ConfidenceGrade::BallparkReliable
-        } else {
-            ConfidenceGrade::DirectionalOnly
-        };
-
-        let confidence = ConfidenceReport {
-            overall_grade: grade,
-            estimated_uncertainty: EstimatedUncertainty {
-                primary_field_pct: disp_uncert_pct,
-                peak_gradient_pct: Some(15.0),
-                method: "two_level_gmg_richardson".into(),
-            },
-            geometry_resolution: GeometryResolutionReport {
-                voxel_size_m: grid.voxel_size,
-                active_bricks: grid.num_bricks(),
-                active_voxels: fine.colored_nodes.len(),
-                cut_voxels: grid.stats.cut_boundary_voxels,
-                min_wall_voxels: None,
-                underresolved_regions: Vec::new(),
-            },
-            physics_flags: flags,
-            omitted_physics: Vec::new(),
-            ready_for_puzzle: ReadyForPuzzle {
-                recommended: escalate,
-                reason: if esc_reasons.is_empty() {
-                    "Linear elastic check well within Blocks ±20% envelope.".into()
-                } else {
-                    esc_reasons.join("; ")
-                },
-            },
-        };
+        .into_report()?;
 
         Ok(StructuralResult {
             nodal_displacement_m: u,
@@ -1188,10 +1612,24 @@ impl StructuralSolver {
             peak_von_mises_pa: peak_vm_pa,
             min_safety_factor,
             hotspots,
-            iterations: iters,
-            relative_residual: rel_res,
+            iterations: outcome.iterations,
+            relative_residual: outcome.relative_residual,
+            converged,
+            warm_start_used: outcome.warm_start_used,
+            coarse_solver_fallback,
             solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
             confidence,
         })
+    }
+}
+
+/// Every recovered element stress must be finite (`f64::max` would silently drop a NaN peak).
+pub(crate) fn ensure_finite_stresses(stresses: &[ElementStress]) -> Result<()> {
+    match stresses.iter().position(|e| !e.von_mises_pa.is_finite()) {
+        None => Ok(()),
+        Some(i) => Err(BlocksError::NonFiniteResult(format!(
+            "recovered von Mises stress of element {i} is {}",
+            stresses[i].von_mises_pa
+        ))),
     }
 }

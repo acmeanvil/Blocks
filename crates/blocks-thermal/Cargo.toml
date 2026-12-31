@@ -16,3 +16,6 @@ wgpu.workspace = true
 
 [dev-dependencies]
 blocks-geometry.workspace = true
+
+[lints]
+workspace = true

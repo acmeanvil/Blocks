@@ -5,9 +5,12 @@
 //! as the inverse operator `K^-1`, and exact `f64` Rayleigh–Ritz Jacobi eigensolver on the
 //! tiny `m × m` projected subspace!
 
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use blocks_core::Result;
+use blocks_core::{
+    BlocksError, Result, check_cancelled, ensure_finite_f32, ensure_finite_f64, is_unconverged,
+};
 use blocks_gpu::WgpuBackend;
 use blocks_grid::BrickGrid;
 use rayon::prelude::*;
@@ -29,8 +32,26 @@ pub struct ModalResult {
     /// Mass-normalized mode shapes (`n_modes` vectors, each of length `3 * num_nodes`).
     pub mode_shapes: Vec<Vec<f32>>,
     pub subspace_iterations: usize,
+    /// `true` only when the requested eigenvalues changed by less than
+    /// [`MODAL_EIGEN_TOLERANCE`] between the last two subspace iterations **and** every inner
+    /// `K⁻¹` solve of the last iteration met its tolerance.
+    pub converged: bool,
+    /// Largest relative eigenvalue change between the last two subspace iterations.
+    pub max_eigen_rel_change: f64,
+    /// Worst relative residual of the inner PCG solves in the last subspace iteration.
+    pub max_inner_residual: f64,
     pub solve_time_ms: f64,
 }
+
+/// Hard cap on the number of modes per request (each mode costs a full PCG solve per subspace
+/// iteration and a full-length shape vector).
+pub use blocks_core::MAX_MODAL_MODES;
+/// Relative eigenvalue change below which subspace iteration is declared converged.
+pub const MODAL_EIGEN_TOLERANCE: f64 = 1e-3;
+/// Relative residual required of each inner `K y = M x` solve.
+pub const MODAL_INNER_TOLERANCE: f64 = 1e-5;
+const MODAL_MAX_SUBSPACE_ITERATIONS: usize = 16;
+const MODAL_INNER_MAX_ITERATIONS: usize = 80;
 
 pub struct ModalSolver;
 
@@ -42,11 +63,38 @@ impl ModalSolver {
         n_modes: usize,
         gpu: Option<&WgpuBackend>,
     ) -> Result<ModalResult> {
+        Self::solve_cancellable(grid, problem, n_modes, gpu, None)
+    }
+
+    /// [`Self::solve`] with cooperative cancellation, polled before every inner solve and inside
+    /// every inner PCG iteration.
+    pub fn solve_cancellable(
+        grid: &BrickGrid,
+        problem: &StructuralProblem,
+        n_modes: usize,
+        gpu: Option<&WgpuBackend>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ModalResult> {
         let t0 = Instant::now();
+        if n_modes == 0 || n_modes > MAX_MODAL_MODES {
+            return Err(BlocksError::InvalidParameter(format!(
+                "modal_modes = {n_modes} must lie in 1..={MAX_MODAL_MODES}"
+            )));
+        }
+        problem.validate()?;
         let hier = SolidHierarchy::build(grid, problem)?;
+        // A free-free (or under-restrained) model has a singular K and no inverse iteration;
+        // loads are irrelevant to a modal solve, so they are not required.
+        hier.ensure_well_posed(grid, problem, false)?;
         let fine = &hier.levels[0];
         let n_dofs = fine.num_nodes * 3;
-        let m_sub = (n_modes + 3).min(n_dofs.max(1));
+        let n_free = hier.levels[0].constrained.iter().filter(|&&c| !c).count();
+        if n_free < n_modes {
+            return Err(BlocksError::InvalidParameter(format!(
+                "model has {n_free} free DOFs, fewer than the {n_modes} modes requested"
+            )));
+        }
+        let m_sub = (n_modes + 3).min(n_free);
 
         // Assemble lumped diagonal nodal mass M_i = sum_{e∋i} (rho * v_e * h^3 / 8)
         let h3 = (grid.voxel_size as f64).powi(3);
@@ -66,16 +114,18 @@ impl ModalSolver {
             }
         }
 
-        let gpu_op = gpu.map(|g| {
-            SolidGpuOperator::new(
-                g,
-                n_dofs,
-                &fine.elem_ref.k_condensed_f64,
-                &fine.colored_nodes,
-                &fine.colored_scales,
-                fine.color_ranges,
-            )
-        });
+        let gpu_op = gpu
+            .map(|g| {
+                SolidGpuOperator::new(
+                    g,
+                    n_dofs,
+                    &fine.elem_ref.k_condensed_f64,
+                    &fine.colored_nodes,
+                    &fine.colored_scales,
+                    fine.color_ranges,
+                )
+            })
+            .transpose()?;
 
         // Deterministic linearly-independent initial subspace vectors (low-order spatial polynomials)
         let mut x_vecs: Vec<Vec<f32>> = (0..m_sub)
@@ -90,13 +140,23 @@ impl ModalSolver {
                         0 => (0.0, x, 0.0),
                         1 => (0.0, 0.0, x),
                         2 => (0.0, x * x, y),
-                        3 => (0.0, -z * x, y * x), // torsion-like
+                        3 => (0.0, -z * x, y * x),  // torsion-like
                         4 => (x, y * 0.1, z * 0.1), // axial
-                        _ => (y, (x * 0.17 * (k as f32)).sin(), (x * 0.13 * (k as f32)).cos()),
+                        _ => (
+                            y,
+                            (x * 0.17 * (k as f32)).sin(),
+                            (x * 0.13 * (k as f32)).cos(),
+                        ),
                     };
-                    if !fine.constrained[d] { v[d] = vx; }
-                    if !fine.constrained[d + 1] { v[d + 1] = vy; }
-                    if !fine.constrained[d + 2] { v[d + 2] = vz; }
+                    if !fine.constrained[d] {
+                        v[d] = vx;
+                    }
+                    if !fine.constrained[d + 1] {
+                        v[d + 1] = vy;
+                    }
+                    if !fine.constrained[d + 2] {
+                        v[d + 2] = vz;
+                    }
                 }
                 v
             })
@@ -106,9 +166,12 @@ impl ModalSolver {
         let mut prev_eigs = vec![0.0f64; n_modes];
         let mut final_eigs = vec![0.0f64; m_sub];
         let mut sub_iters = 0usize;
+        let mut max_rel_change = f64::INFINITY;
+        let mut max_inner_residual = 0.0f64;
 
-        for iter in 1..=8 {
+        for iter in 1..=MODAL_MAX_SUBSPACE_ITERATIONS {
             sub_iters = iter;
+            max_inner_residual = 0.0;
             // 1. Inverse iteration: solve K * Y_j = M * X_j (warm-started with GMG-PCG!)
             let mut y_vecs = Vec::with_capacity(m_sub);
             for xj in &x_vecs {
@@ -117,7 +180,16 @@ impl ModalSolver {
                     .zip(mass_diag.par_iter())
                     .map(|(&xi, &mi)| (mi * xi as f64) as f32)
                     .collect();
-                let (yj, _, _) = hier.solve_pcg(&rhs, None, 1e-5, 50, gpu_op.as_ref())?;
+                check_cancelled(cancel, "modal subspace iteration")?;
+                let (yj, outcome) = hier.solve_pcg(
+                    &rhs,
+                    None,
+                    MODAL_INNER_TOLERANCE,
+                    MODAL_INNER_MAX_ITERATIONS,
+                    gpu_op.as_ref(),
+                    cancel,
+                )?;
+                max_inner_residual = max_inner_residual.max(outcome.relative_residual);
                 y_vecs.push(yj);
             }
 
@@ -149,7 +221,9 @@ impl ModalSolver {
             }
 
             // 4. Solve tiny symmetric eigenvalue problem K_sub * Q = Q * Lambda via Jacobi rotations!
+            ensure_finite_f64("projected modal stiffness", &k_sub)?;
             let (eigs, q_mat) = symmetric_jacobi_eigen(m_sub, &k_sub);
+            ensure_finite_f64("modal eigenvalues", &eigs)?;
 
             // Sort ascending
             let mut order: Vec<usize> = (0..m_sub).collect();
@@ -171,14 +245,14 @@ impl ModalSolver {
             x_vecs = next_x;
 
             if iter >= 2 {
-                let max_rel_change = (0..n_modes)
+                max_rel_change = (0..n_modes)
                     .map(|k| {
                         let e_new = final_eigs[k];
                         let e_old = prev_eigs[k];
                         (e_new - e_old).abs() / e_new.max(1e-12)
                     })
                     .fold(0.0f64, f64::max);
-                if max_rel_change < 1e-3 {
+                if max_rel_change < MODAL_EIGEN_TOLERANCE {
                     break;
                 }
             }
@@ -197,10 +271,19 @@ impl ModalSolver {
             })
             .collect();
 
+        for shape in x_vecs.iter().take(n_modes) {
+            ensure_finite_f32("mode shape", shape)?;
+        }
+        let converged = !is_unconverged(max_rel_change, MODAL_EIGEN_TOLERANCE)
+            && !is_unconverged(max_inner_residual, MODAL_INNER_TOLERANCE);
+
         Ok(ModalResult {
             modes,
             mode_shapes: x_vecs.into_iter().take(n_modes).collect(),
             subspace_iterations: sub_iters,
+            converged,
+            max_eigen_rel_change: max_rel_change,
+            max_inner_residual,
             solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
     }
@@ -240,7 +323,7 @@ fn m_orthonormalize(vecs: &mut [Vec<f32>], m: &[f64]) {
 
 /// Classic cyclic Jacobi eigensolver for a tiny symmetric `n × n` matrix (`n <= 16`).
 /// Returns `(eigenvalues, eigenvectors_col_major_as_row_major_Q)`.
-fn symmetric_jacobi_eigen(n: usize, a_in: &[f64]) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn symmetric_jacobi_eigen(n: usize, a_in: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let mut a = a_in.to_vec();
     let mut q = vec![0.0f64; n * n];
     for i in 0..n {
@@ -328,10 +411,26 @@ mod tests {
                 half_thick: 0.5 * thick,
                 hole_radius,
                 regions: vec![
-                    FeatureRegion { id: 1, name: "x_min".into(), entity_ref: Some("b1:F01".into()) },
-                    FeatureRegion { id: 2, name: "x_max".into(), entity_ref: Some("b1:F02".into()) },
-                    FeatureRegion { id: 3, name: "hole_wall".into(), entity_ref: Some("b1:F03".into()) },
-                    FeatureRegion { id: 4, name: "outer_sides".into(), entity_ref: Some("b1:F04".into()) },
+                    FeatureRegion {
+                        id: 1,
+                        name: "x_min".into(),
+                        entity_ref: Some("b1:F01".into()),
+                    },
+                    FeatureRegion {
+                        id: 2,
+                        name: "x_max".into(),
+                        entity_ref: Some("b1:F02".into()),
+                    },
+                    FeatureRegion {
+                        id: 3,
+                        name: "hole_wall".into(),
+                        entity_ref: Some("b1:F03".into()),
+                    },
+                    FeatureRegion {
+                        id: 4,
+                        name: "outer_sides".into(),
+                        entity_ref: Some("b1:F04".into()),
+                    },
                 ],
             }
         }
@@ -471,8 +570,16 @@ mod tests {
             res_4.iterations,
             res_4.solve_time_ms
         );
-        assert!(err_4 < 0.08, "4-voxel cantilever deflection err {:.2}% > 8%", err_4 * 100.0);
-        assert!(stress_err < 0.20, "cantilever bending stress err {:.2}% > 20%", stress_err * 100.0);
+        assert!(
+            err_4 < 0.08,
+            "4-voxel cantilever deflection err {:.2}% > 8%",
+            err_4 * 100.0
+        );
+        assert!(
+            stress_err < 0.20,
+            "cantilever bending stress err {:.2}% > 20%",
+            stress_err * 100.0
+        );
 
         // Warm-start after 5% load tweak
         let mut prob_warm = prob.clone();
@@ -500,7 +607,8 @@ mod tests {
                 &fine.colored_nodes,
                 &fine.colored_scales,
                 fine.color_ranges,
-            );
+            )
+            .unwrap();
             // Smooth non-equilibrium displacement field (avoids 1e5x zero-residual cancellation on exact solution)
             let mut u_test = vec![0.0f64; fine.num_nodes * 3];
             for (nid, &nc) in fine.node_coords.iter().enumerate() {
@@ -543,7 +651,11 @@ mod tests {
             modal.subspace_iterations,
             modal.solve_time_ms
         );
-        assert!(f1_err < 0.10, "first bending mode err {:.2}% > 10%", f1_err * 100.0);
+        assert!(
+            f1_err < 0.10,
+            "first bending mode err {:.2}% > 10%",
+            f1_err * 100.0
+        );
     }
 
     #[test]
@@ -552,6 +664,7 @@ mod tests {
         // L = 120 mm, W = 60 mm, t = 6 mm, R = 6 mm (D/W = 0.2 -> finite-width Roark K_t ≈ 3.14)
         let mat = Material::aluminum_6061_t6();
         let sigma_0 = 50e6f64; // 50 MPa nominal
+        #[allow(clippy::approx_constant)] // a stress-concentration factor, not pi
         let kt_finite = 3.14f64; // Roark / Howland finite-width plate D/W = 0.2 (nominal sigma_0 basis)
         let peak_expected = kt_finite * sigma_0;
 

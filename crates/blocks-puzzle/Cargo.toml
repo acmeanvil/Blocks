@@ -9,5 +9,13 @@ repository.workspace = true
 blocks-core.workspace = true
 blocks-geometry.workspace = true
 blocks-grid.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+# JSON Schema derives for the Sprint wire types (used by blocksd to publish `schemas/`).
+schema = ["dep:schemars"]
+
+[lints]
+workspace = true

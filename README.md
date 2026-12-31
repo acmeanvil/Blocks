@@ -1,20 +1,137 @@
-# Blocks — Open-Source Voxel Solver Landscape Survey
+# Blocks — inline voxel engineering analysis engine
 
-This repository contains a technical survey of the open-source ecosystem of **voxel solvers, sparse volumetric data structures, and unfitted/immersed discretization libraries** suitable for engineering analysis.
+Blocks is a Rust workspace for fast, approximate ("is this design in the ballpark?") engineering
+analysis on voxel grids built directly from implicit SDFs or triangle meshes: linear-static
+structural, steady thermal, lattice-Boltzmann fluid flow and conjugate heat transfer. It is used
+from **Sprint** (explicit B-Rep CAD) over a local daemon and from **Clay** (implicit CAD) as a
+library, and it also ships an MCP server for AI agents.
 
-The survey focuses on a unified voxel-native engineering architecture:
-- **Structural & Thermal Physics:** Matrix-free **Geometric Multigrid (GMG)** on uniform or octree voxel grids.
-- **Fluid Dynamics:** **Lattice Boltzmann Method (LBM)** on uniform or block-structured octree grids.
-- **Geometry Representation:** Implicit **Signed Distance Fields (SDFs)** and **Sparse Voxel Octrees (SVOs)** / wide-branching sparse trees (VDB, SPGrid, Morton/Hilbert octree forests).
-- **Boundary Fidelity:** **Cut-Cell**, **Immersed Boundary (IB)**, **Finite Cell Method (FCM)**, **CutFEM**, and **Shifted Boundary Method (SBM)** to eliminate voxel staircasing errors without body-fitted meshing.
+The repository additionally contains the open-source landscape survey that informed the design
+([below](#open-source-landscape-survey-documents)).
+
+> **Status.** Pre-1.0. The design goal is a **50 ms – 2 s** answer within **±20 %**. That goal is
+> not enforced: there is no latency benchmark, and accuracy is asserted only on a handful of
+> canonical cases ([measured figures](docs/06-architecture-specification.md#6-solvers-and-measured-accuracy)).
+> Treat results as estimates and read the `ConfidenceReport` returned with every solve.
+
+## Workspace
+
+| Crate | What it is |
+| :--- | :--- |
+| `blocks-core` | IR: study spec, features, materials, confidence report, errors, capabilities table |
+| `blocks-geometry` | Geometry sources: Fidget/Rhai SDFs, indexed / STL / 3MF meshes, primitives |
+| `blocks-grid` | `8³` brick-sparse voxel grid, cut-cell classification, region tags |
+| `blocks-gpu` | `wgpu` compute backend, CPU backend, dense coarse-grid solver |
+| `blocks-solid`, `blocks-thermal`, `blocks-fluid`, `blocks-cht` | The solvers |
+| `blocks-engine` | `Session`: load geometry → configure study → solve → probe / compare / export |
+| `blocks-puzzle` | Study-bundle writer, design-package reader (geometry input), strict Sprint manifest translator. The name is historical |
+| `blocksd` | The daemon: same-user Unix socket (JSON-RPC 2.0) + authenticated loopback HTTP |
+| `blocks-mcp` | MCP stdio server (9 tools) |
+| `blocks-cli` | `blocks` binary: `info`, `solve`, `check-package`, `mcp`, `serve` |
+
+```sh
+cargo build --release --locked -p blocksd -p blocks-mcp -p blocks-cli   # the three binaries
+cargo test --workspace
+```
+
+Release binaries for macOS arm64 and Linux x86_64 are built by
+`.github/workflows/release-binaries.yml` and uploaded as workflow artifacts. They are unsigned and
+not notarised. Blocks builds on macOS and Linux only.
+
+## Running the daemon
+
+```sh
+blocksd                                   # or: blocks serve   (the same implementation)
+blocksd --workspace-root ~/cad/project    # allow file-path sources and exports in that tree
+blocksd --help
+```
+
+On start `blocksd` logs one JSON line (`"event":"daemon_ready"`) to stderr with the socket path,
+HTTP address and token-file path. **[docs/operations.md](docs/operations.md)** covers flags, the
+token file, workspace roots, logs, metrics and troubleshooting.
+
+**Security model (local, single user), in brief:**
+
+- **HTTP** binds `127.0.0.1:27184`. Every route except `GET /v1/live` requires
+  `Authorization: Bearer <token>`; the token is random per launch and written mode 0600 to
+  `<runtime dir>/http-token`. Requests with a foreign `Host`, any `Origin` header, or a non-JSON
+  `POST` body are refused. A non-loopback bind requires `--allow-remote` and is plain text.
+- **Unix socket** `<runtime dir>/blocks.sock`, mode 0600, with a peer-uid check.
+- **File paths from clients** are refused unless inside a `--workspace-root`. The default is no
+  roots. `blocks-mcp` / `blocks mcp` default the root to their working directory.
+
+## API (version 3)
+
+**HTTP routes:** `GET /v1/live`, `GET /v1/health`, `GET /v1/capabilities`, `GET /v1/metrics`,
+`POST /v1/rpc` (JSON-RPC), `POST /v1/sprint/verify`, `DELETE /v1/studies/<id>`,
+`DELETE /v1/models/<id>`, `GET /v1/fields/<study_id>/<field>`, and the job API
+`POST /v1/jobs` → `GET /v1/jobs/<id>` → `GET /v1/jobs/<id>/result?wait_ms=N` /
+`POST /v1/jobs/<id>/cancel`.
+
+- `GET /v1/capabilities` is the single table of what the engine accepts (physics, features, value
+  keys and units, solver options, geometry sources, the Sprint manifest vocabulary). Build client
+  UI from it; `/v1/health` carries a `capabilities_hash` to cache against.
+- `POST /v1/sprint/verify` accepts manifest schema **0.2** only: boundary conditions carry `kind`,
+  `units` is mandatory, unknown keys are refused. An optional `client_job_id` makes the call
+  cancellable with `POST /v1/jobs/<client_job_id>/cancel`.
+- Errors are JSON `{"error_code", "message", ...}` with a matching HTTP status. Branch on
+  `error_code`. The table is in
+  [the specification, §9.6](docs/06-architecture-specification.md#96-errors).
+- JSON Schemas for the verify request, verify response and error body are generated from the Rust
+  types into [`schemas/`](schemas/); `cargo test -p blocksd --test schemas` fails when they are
+  stale.
+
+**MCP tools:** `blocks_capabilities`, `blocks_load_geometry`, `blocks_configure_study`,
+`blocks_solve` (progress notifications, cancellable), `blocks_cancel`, `blocks_probe`,
+`blocks_compare`, `blocks_drop_study`, `blocks_export_study_bundle`.
+
+## Getting a design into Puzzle
+
+Use **Sprint's native Puzzle-project export**. Blocks writes nothing that Puzzle imports.
+
+`export_study_bundle` / `blocks_export_study_bundle` write a *study bundle*: a folder with the
+estimate (JSON), the fields (VTI for ParaView, and CSV) and the geometry, for a person or a script
+to inspect. When the geometry in it is a voxelised stand-in it is labelled `voxel_proxy`. The
+earlier plan to import such a folder into Puzzle as an "ADR 0101 Design Package" was retired and
+the importer will not be built.
+
+## Known limitations
+
+- **Sprint verify is linear-static, single-material only.** Unsupported boundary-condition kinds
+  (`pinned_support`, `frictionless_support`), missing materials and multi-material scenes are
+  refused with an error naming the offender; nothing is approximated silently.
+- **Fluid results may use a raised viscosity.** On a coarse grid the solver keeps the cell
+  Reynolds number at or below 20 and reports the ratio of simulated to physical viscosity; above
+  1.5× the result carries an `artificial_viscosity` warning.
+- **Thin, non-grid-aligned walls** are the weak case for the default structural solver (35 % off on
+  the in-repo 3.57-voxel beam; 16 % with `enable_agfem` + `enable_sbm`).
+- **Every geometry edit rebuilds the grid.** There is no incremental re-solve.
+- **Results are evicted** least-recently-used when the session exceeds its memory budget; an
+  evicted study answers `not_solved`. Models and studies otherwise live until dropped or the
+  daemon exits (idle timeout 15 min by default).
+- **No progress percentage**, only elapsed time.
+- **macOS and Linux only.** `blocksd` refuses to compile elsewhere.
+
+Everything an earlier specification promised that does not exist is listed in
+[§13 of the specification](docs/06-architecture-specification.md#13-not-implemented--roadmap-as-of-2026-12-30).
 
 ---
 
 ## Documentation
 
-### Architecture Specification
-- **[06 — Blocks Architecture Specification](docs/06-architecture-specification.md)**
-  Full design for the near-instant (**50 ms – 2 s**, **±20% accuracy**) inline engineering engine co-developed with **Sprint** (user-driven, AI-aided explicit B-Rep CAD) and **Clay** (AI-driven implicit/explicit CAD): `blocks-engine` library core + `blocksd` daemon (`mmap` shm + HTTP/IPC + MCP), dual `GeometrySource` (Fidget SDF + Sprint `face_pick_id` / STL / 3MF / STEP), shared `8³` brick-sparse `wgpu`/CPU backbone, parallel Track A (Condensed-Q1 `C3D8I` Structural & Thermal GMG) and Track B (D3Q19 Streaming LBM & CHT), `ConfidenceReport`, and the zero-reentry **Puzzle ADR 0101** handoff contract.
+- **[06 — Blocks Architecture Specification](docs/06-architecture-specification.md)** — what the
+  code does today: process model, authentication, job API, limits, error codes, capabilities, what
+  each solver does and its measured accuracy on the in-repo benchmarks, memory per voxel, and a
+  dated list of what is not implemented.
+- **[Operations](docs/operations.md)** — running and troubleshooting the daemon; release builds.
+
+## Open-Source Voxel Solver Landscape Survey
+
+The survey covers the open-source ecosystem of **voxel solvers, sparse volumetric data structures, and unfitted/immersed discretization libraries** suitable for engineering analysis, around a unified voxel-native architecture:
+- **Structural & Thermal Physics:** Matrix-free **Geometric Multigrid (GMG)** on uniform or octree voxel grids.
+- **Fluid Dynamics:** **Lattice Boltzmann Method (LBM)** on uniform or block-structured octree grids.
+- **Geometry Representation:** Implicit **Signed Distance Fields (SDFs)** and **Sparse Voxel Octrees (SVOs)** / wide-branching sparse trees (VDB, SPGrid, Morton/Hilbert octree forests).
+- **Boundary Fidelity:** **Cut-Cell**, **Immersed Boundary (IB)**, **Finite Cell Method (FCM)**, **CutFEM**, and **Shifted Boundary Method (SBM)** to eliminate voxel staircasing errors without body-fitted meshing.
 
 ### Open-Source Landscape Survey Documents
 

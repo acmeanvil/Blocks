@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use blocks_core::Result;
-use blocks_gpu::WgpuBackend;
+use blocks_gpu::{GpuBufferPlan, WgpuBackend};
 use blocks_grid::BrickGrid;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -30,7 +30,14 @@ pub struct LbmGpuParams {
     pub brick_nx: u32,
     pub brick_ny: u32,
     pub brick_nz: u32,
-    pub _pad: u32,
+    /// Open-boundary faces: inlet face code in bits 0..8, outlet face code in bits 8..16
+    /// (`DomainFace::code()`: 0 = x_min, 1 = x_max, 2 = y_min, 3 = y_max, 4 = z_min, 5 = z_max).
+    pub open_faces: u32,
+}
+
+/// Pack the inlet and outlet face codes for `LbmGpuParams::open_faces`.
+pub fn pack_open_faces(inlet: crate::model::DomainFace, outlet: crate::model::DomainFace) -> u32 {
+    inlet.code() | (outlet.code() << 8)
 }
 
 /// Persistent VRAM ping-pong LBM simulator running 100% resident on GPU.
@@ -52,7 +59,48 @@ pub struct LbmGpuState<'a> {
 }
 
 impl<'a> LbmGpuState<'a> {
+    /// Buffer sizes this state needs, for `WgpuBackend::check_plan`.
+    pub fn plan(grid: &BrickGrid) -> GpuBufferPlan {
+        let slots = grid.total_voxel_slots() as u64;
+        let populations = slots * Q as u64 * 4;
+        let wall_q = slots * (Q as u64 - 1) * 4;
+        let adjacency = grid.num_bricks() as u64 * 27 * 4;
+        GpuBufferPlan {
+            what: "LBM GPU state",
+            largest_buffer_bytes: populations.max(wall_q).max(adjacency),
+            total_bytes: 2 * populations + wall_q + adjacency + slots * 4 + slots * 16,
+            workgroups: grid.num_bricks() as u64,
+            storage_buffers: 6,
+        }
+    }
+
+    /// Create the state. The buffer sizes are checked against the device limits first and
+    /// creation runs inside error scopes, so a grid that does not fit returns
+    /// `BlocksError::GpuUnavailable` (the caller falls back to the CPU) instead of panicking.
     pub fn new(
+        gpu: &'a WgpuBackend,
+        grid: &BrickGrid,
+        adj_with_periodic: &[[u32; 27]],
+        node_type: &[u32],
+        wall_q: &[f32],
+        initial_f: &[f32],
+        params: LbmGpuParams,
+    ) -> Result<Self> {
+        gpu.check_plan(&Self::plan(grid))?;
+        gpu.guarded("LBM GPU state", || {
+            Self::build(
+                gpu,
+                grid,
+                adj_with_periodic,
+                node_type,
+                wall_q,
+                initial_f,
+                params,
+            )
+        })
+    }
+
+    fn build(
         gpu: &'a WgpuBackend,
         grid: &BrickGrid,
         adj_with_periodic: &[[u32; 27]],
@@ -120,26 +168,68 @@ impl<'a> LbmGpuState<'a> {
             label: Some("lbm_bg_a_to_b"),
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: adj_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: node_type_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: wall_q_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: f_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: f_b.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: macro_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: adj_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: node_type_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wall_q_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: f_a.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: f_b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: macro_buf.as_entire_binding(),
+                },
             ],
         });
         let bg_b_to_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lbm_bg_b_to_a"),
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: adj_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: node_type_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: wall_q_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: f_b.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: f_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: macro_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: adj_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: node_type_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wall_q_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: f_b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: f_a.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: macro_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -162,9 +252,10 @@ impl<'a> LbmGpuState<'a> {
     }
 
     /// Dispatch `steps` consecutive LBM iterations inside a single GPU command submission!
-    pub fn step_batch(&mut self, steps: usize) {
+    pub fn step_batch(&mut self, steps: usize) -> Result<()> {
+        self.gpu.ensure_healthy()?;
         if steps == 0 {
-            return;
+            return Ok(());
         }
         let mut encoder =
             self.gpu
@@ -188,6 +279,7 @@ impl<'a> LbmGpuState<'a> {
             self.flip = !self.flip;
         }
         self.gpu.queue().submit(Some(encoder.finish()));
+        Ok(())
     }
 
     /// Read back macroscopic `(ux, uy, uz, drho)` in lattice units.
@@ -196,7 +288,9 @@ impl<'a> LbmGpuState<'a> {
             .gpu
             .readback_f32_buffer(&self.macro_buf, self.total_voxels * 4)?;
         Ok(raw
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| [c[0], c[1], c[2], c[3]])
             .collect())
     }
@@ -204,7 +298,6 @@ impl<'a> LbmGpuState<'a> {
     /// Read back current population buffer (for warm-start caching across CAD edits).
     pub fn readback_populations(&self) -> Result<Vec<f32>> {
         let active = if self.flip { &self.f_b } else { &self.f_a };
-        self.gpu
-            .readback_f32_buffer(active, self.total_voxels * Q)
+        self.gpu.readback_f32_buffer(active, self.total_voxels * Q)
     }
 }

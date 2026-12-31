@@ -48,7 +48,11 @@ impl ThermalProblem {
                 material.name
             ))
         })?;
-        let rho_cp = material.density_kg_m3 * material.specific_heat_j_kgk.unwrap_or(500.0);
+        // Heat capacity only enters transient steps. It is NOT defaulted: a transient step on a
+        // material without `specific_heat_j_kgk` is rejected by `validate`.
+        let rho_cp = material
+            .specific_heat_j_kgk
+            .map_or(f64::NAN, |cp| material.density_kg_m3 * cp);
         Ok(Self {
             conductivity_w_mk: k,
             rho_cp_j_m3k: rho_cp,
@@ -57,6 +61,50 @@ impl ThermalProblem {
             max_iterations: 40,
             transient_dt_s: None,
         })
+    }
+
+    /// Reject non-physical parameters and non-finite boundary values before assembly.
+    pub fn validate(&self) -> Result<()> {
+        let pos = |name: &str, v: f64| {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(BlocksError::InvalidParameter(format!(
+                    "{name} = {v} must be finite and > 0"
+                )))
+            }
+        };
+        pos("conductivity_w_mk", self.conductivity_w_mk)?;
+        pos("relative_tolerance", self.relative_tolerance)?;
+        if self.max_iterations == 0 {
+            return Err(BlocksError::InvalidParameter(
+                "max_iterations must be >= 1".into(),
+            ));
+        }
+        if let Some(dt) = self.transient_dt_s {
+            pos("transient_dt_s", dt)?;
+            if !(self.rho_cp_j_m3k.is_finite() && self.rho_cp_j_m3k > 0.0) {
+                return Err(BlocksError::InvalidParameter(
+                    "a transient thermal step needs the material's specific_heat_j_kgk (rho*cp is not defaulted)".into(),
+                ));
+            }
+        }
+        for bc in &self.bcs {
+            let ok = match *bc {
+                ThermalBc::Temperature { temp_k, .. } => temp_k.is_finite() && temp_k > 0.0,
+                ThermalBc::Convection {
+                    h_w_m2k, t_inf_k, ..
+                } => h_w_m2k.is_finite() && h_w_m2k > 0.0 && t_inf_k.is_finite() && t_inf_k > 0.0,
+                ThermalBc::HeatFlux { q_w_m2, .. } => q_w_m2.is_finite(),
+                ThermalBc::HeatGeneration { q_w_m3 } => q_w_m3.is_finite(),
+            };
+            if !ok {
+                return Err(BlocksError::InvalidParameter(format!(
+                    "thermal boundary condition {bc:?} carries a non-physical value (temperatures and h must be finite and > 0, fluxes finite)"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Translate Puzzle/Sprint `Feature` list into `ThermalBc`s by matching `region.name` or `entity_ref`.
@@ -75,6 +123,16 @@ impl ThermalProblem {
 
         let mut bcs = Vec::new();
         for feat in features {
+            if matches!(
+                feat.feature_type,
+                FeatureType::Temperature | FeatureType::Convection | FeatureType::HeatFlux
+            ) && feat.targets.is_empty()
+            {
+                return Err(BlocksError::InvalidParameter(format!(
+                    "thermal feature '{}' ({:?}) names no target region",
+                    feat.id, feat.feature_type
+                )));
+            }
             match feat.feature_type {
                 FeatureType::Temperature => {
                     let temp_k = *feat.values.get("T").ok_or_else(|| {
@@ -141,7 +199,8 @@ fn resolve_target(map: &HashMap<&str, u16>, target: &str) -> Result<Option<u16>>
     if target == "*" || target == "all" {
         return Ok(None);
     }
-    map.get(target).copied().map(Some).ok_or_else(|| {
-        BlocksError::InvalidParameter(format!("unknown target region '{target}'"))
-    })
+    map.get(target)
+        .copied()
+        .map(Some)
+        .ok_or_else(|| BlocksError::InvalidParameter(format!("unknown target region '{target}'")))
 }

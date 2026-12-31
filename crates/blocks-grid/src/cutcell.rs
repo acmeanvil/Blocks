@@ -30,7 +30,11 @@ pub fn cube_plane_vol_area(normal: [f32; 3], d_norm: f32) -> (f32, f32) {
     let mut c = (normal[2] as f64).abs();
     let len = (a * a + b * b + c * c).sqrt();
     if len < 1e-12 {
-        return if d_norm <= 0.0 { (1.0, 0.0) } else { (0.0, 0.0) };
+        return if d_norm <= 0.0 {
+            (1.0, 0.0)
+        } else {
+            (0.0, 0.0)
+        };
     }
     let inv_len = 1.0 / len;
     a *= inv_len;
@@ -70,7 +74,11 @@ pub fn cube_plane_vol_area(normal: [f32; 3], d_norm: f32) -> (f32, f32) {
     let (v_half, area) = if b <= EPS {
         // 1D axis-aligned cut (c ≈ 1)
         let v = (alpha / c).clamp(0.0, 1.0);
-        let ar = if alpha > 0.0 && alpha < c { 1.0 / c } else { 0.0 };
+        let ar = if alpha > 0.0 && alpha < c {
+            1.0 / c
+        } else {
+            0.0
+        };
         (v, ar)
     } else if a <= EPS {
         // 2D plane cut (a ≈ 0, b > 0, c > 0)
@@ -87,19 +95,13 @@ pub fn cube_plane_vol_area(normal: [f32; 3], d_norm: f32) -> (f32, f32) {
         // General 3D inclusion-exclusion simplex formula
         let inv_abc = 1.0 / (a * b * c);
         let v = (inv_abc / 6.0)
-            * (pos_pow3(alpha)
-                - pos_pow3(alpha - a)
-                - pos_pow3(alpha - b)
-                - pos_pow3(alpha - c)
+            * (pos_pow3(alpha) - pos_pow3(alpha - a) - pos_pow3(alpha - b) - pos_pow3(alpha - c)
                 + pos_pow3(alpha - a - b)
                 + pos_pow3(alpha - a - c)
                 + pos_pow3(alpha - b - c)
                 - pos_pow3(alpha - s));
         let ar = (inv_abc * 0.5)
-            * (pos_pow2(alpha)
-                - pos_pow2(alpha - a)
-                - pos_pow2(alpha - b)
-                - pos_pow2(alpha - c)
+            * (pos_pow2(alpha) - pos_pow2(alpha - a) - pos_pow2(alpha - b) - pos_pow2(alpha - c)
                 + pos_pow2(alpha - a - b)
                 + pos_pow2(alpha - a - c)
                 + pos_pow2(alpha - b - c)
@@ -108,7 +110,10 @@ pub fn cube_plane_vol_area(normal: [f32; 3], d_norm: f32) -> (f32, f32) {
     };
 
     let vol = if mirror { 1.0 - v_half } else { v_half };
-    (vol.clamp(0.0, 1.0) as f32, area.clamp(0.0, 3.0f64.sqrt()) as f32)
+    (
+        vol.clamp(0.0, 1.0) as f32,
+        area.clamp(0.0, 3.0f64.sqrt()) as f32,
+    )
 }
 
 #[cfg(test)]

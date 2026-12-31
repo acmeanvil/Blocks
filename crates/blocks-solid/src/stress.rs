@@ -1,5 +1,5 @@
 //! C3D8I incompatible-mode Cauchy stress recovery, staircase-suppressing SPR nodal smoothing,
-//! and Top-K `EntityRef` / `FeatureRegion`-mapped hotspot extraction for Sprint & Puzzle.
+//! and Top-K `EntityRef` / `FeatureRegion`-mapped hotspot extraction for clients.
 
 use blocks_core::Hotspot;
 use blocks_grid::{BrickGrid, unpack_region_id};

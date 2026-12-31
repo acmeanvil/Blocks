@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use blocks_core::Result;
-use blocks_gpu::WgpuBackend;
+use blocks_gpu::{GpuBufferPlan, WgpuBackend};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -46,7 +46,49 @@ pub struct SolidGpuOperator<'a> {
 }
 
 impl<'a> SolidGpuOperator<'a> {
+    /// What the operator needs from the device for a level with these sizes.
+    pub fn plan(
+        num_dofs: usize,
+        num_elements: usize,
+        color_ranges: [(u32, u32); 8],
+    ) -> GpuBufferPlan {
+        let dof_bytes = num_dofs as u64 * 8;
+        let nodes_bytes = num_elements as u64 * 32;
+        let max_color = color_ranges.iter().map(|&(_, c)| c).max().unwrap_or(0) as u64;
+        GpuBufferPlan {
+            what: "structural GPU operator",
+            largest_buffer_bytes: dof_bytes.max(nodes_bytes),
+            total_bytes: 2 * dof_bytes + nodes_bytes + num_elements as u64 * 4 + 24 * 24 * 8,
+            workgroups: max_color.div_ceil(64),
+            storage_buffers: 5,
+        }
+    }
+
+    /// Create the operator. The buffer sizes are checked against the device limits first and
+    /// creation runs inside error scopes, so a model that does not fit returns
+    /// `BlocksError::GpuUnavailable` (the caller falls back to the CPU) instead of panicking.
     pub fn new(
+        gpu: &'a WgpuBackend,
+        num_dofs: usize,
+        k_ref_f64: &[f64; 24 * 24],
+        colored_nodes: &[[u32; 8]],
+        colored_scales: &[f32],
+        color_ranges: [(u32, u32); 8],
+    ) -> Result<Self> {
+        gpu.check_plan(&Self::plan(num_dofs, colored_nodes.len(), color_ranges))?;
+        gpu.guarded("structural GPU operator", || {
+            Self::build(
+                gpu,
+                num_dofs,
+                k_ref_f64,
+                colored_nodes,
+                colored_scales,
+                color_ranges,
+            )
+        })
+    }
+
+    fn build(
         gpu: &'a WgpuBackend,
         num_dofs: usize,
         k_ref_f64: &[f64; 24 * 24],
@@ -120,12 +162,30 @@ impl<'a> SolidGpuOperator<'a> {
                 label: Some("solid_color_bg"),
                 layout: &layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: k_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: nodes_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: scale_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: u_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: f_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: p_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: k_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: nodes_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: scale_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: u_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: f_buf.as_entire_binding(),
+                    },
                 ],
             });
             color_param_bufs.push(p_buf);
@@ -174,9 +234,11 @@ impl<'a> SolidGpuOperator<'a> {
         }
         self.gpu.queue().submit(Some(encoder.finish()));
 
-        let raw = self.gpu.readback_f32_buffer(&self.f_buf, self.num_dofs * 2)?;
+        let raw = self
+            .gpu
+            .readback_f32_buffer(&self.f_buf, self.num_dofs * 2)?;
         let mut out = Vec::with_capacity(self.num_dofs);
-        for (i, chunk) in raw.chunks_exact(2).enumerate() {
+        for (i, chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
             out.push(if constrained[i] {
                 0.0
             } else {

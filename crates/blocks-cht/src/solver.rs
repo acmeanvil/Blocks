@@ -4,10 +4,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use blocks_core::{
-    ConfidenceGrade, ConfidenceReport, EstimatedUncertainty, FlagSeverity,
-    GeometryResolutionReport, PhysicsFlag, ReadyForPuzzle, Result,
+    BlocksError, ConfidenceReport, EstimatedUncertainty, PhysicsFlag, Result, check_cancelled,
+    ensure_finite_f64, ensure_finite_scalar, is_converged,
 };
-use blocks_fluid::{DomainFace, FluidResult, LbmSolver, solve_sequenced};
+use blocks_fluid::{DomainFace, FluidResult, LbmSolver, solve_sequenced_on};
 use blocks_geometry::GeometrySource;
 use blocks_gpu::WgpuBackend;
 use blocks_grid::{BRICK_DIM, BRICK_VOL, BrickGrid, DomainMode};
@@ -38,6 +38,8 @@ pub struct ChtResult {
     pub thermal_resistance_k_w: f64,
     pub energy_iterations: usize,
     pub energy_residual: f64,
+    /// `true` only when `energy_residual <= energy_tolerance` (NaN-safe).
+    pub energy_converged: bool,
     pub fluid_time_ms: f64,
     pub energy_time_ms: f64,
     pub total_time_ms: f64,
@@ -61,28 +63,31 @@ impl ChtSolver {
         cancel: Option<&AtomicBool>,
     ) -> Result<ChtResult> {
         let t_total = Instant::now();
+        problem.validate()?;
+        check_cancelled(cancel, "before CHT fluid phase")?;
+        if !matches!(grid.mode, DomainMode::SolidAndFluid { .. }) {
+            return Err(BlocksError::InvalidParameter(
+                "a CHT solve needs a grid built with DomainMode::SolidAndFluid".into(),
+            ));
+        }
 
-        // Phase 1: Steady fluid velocity & pressure field on the shared brick grid.
+        // Phase 1: Steady fluid velocity & pressure field on the shared brick grid. The
+        // sequenced path solves on the caller's `grid` too, so every returned field is indexed
+        // by exactly that grid; a cancel is an error, never a coarse or truncated field.
         let t_fluid = Instant::now();
-        let (grid_owned, fluid_res) = if problem.fluid_sequenced && initial_populations.is_none() {
-            let dom = match grid.mode {
-                DomainMode::SolidAndFluid { domain_bounds } => domain_bounds,
-                DomainMode::SolidOnly => source.bounds(),
-            };
+        let fluid_res = if problem.fluid_sequenced && initial_populations.is_none() {
             let coarse_steps = (problem.fluid.config.max_steps / 3).max(200);
-            let (sg, sr) = solve_sequenced(
-                dom,
-                grid.voxel_size,
+            solve_sequenced_on(
+                grid,
                 source,
                 &problem.fluid,
                 coarse_steps,
                 gpu,
                 cancel,
                 &mut |_: &blocks_fluid::FluidFrame| {},
-            )?;
-            (Some(sg), sr)
+            )?
         } else {
-            let sr = LbmSolver::solve_streaming(
+            LbmSolver::solve_streaming(
                 grid,
                 source,
                 &problem.fluid,
@@ -90,11 +95,18 @@ impl ChtSolver {
                 gpu,
                 cancel,
                 &mut |_: &blocks_fluid::FluidFrame| {},
-            )?;
-            (None, sr)
+            )?
         };
         let fluid_time_ms = t_fluid.elapsed().as_secs_f64() * 1e3;
-        let g = grid_owned.as_ref().unwrap_or(grid);
+        let g = grid;
+        if fluid_res.is_fluid.len() != g.total_voxel_slots() {
+            return Err(BlocksError::SolverFailure(format!(
+                "fluid field has {} slots but the grid has {}",
+                fluid_res.is_fluid.len(),
+                g.total_voxel_slots()
+            )));
+        }
+        check_cancelled(cancel, "before CHT energy phase")?;
 
         // Phase 2: Monolithic implicit coupled solid+fluid energy solve (in excess temperature theta = T - t_in_ref).
         let t_energy = Instant::now();
@@ -107,23 +119,32 @@ impl ChtSolver {
             0.0,
             problem.energy_tolerance,
             problem.energy_max_iterations,
-        );
+            cancel,
+        )?;
         let t_vec: Vec<f64> = theta_vec.into_iter().map(|th| th + t_in_ref).collect();
+        ensure_finite_f64("CHT temperature field", &t_vec)?;
         let energy_time_ms = t_energy.elapsed().as_secs_f64() * 1e3;
 
         // Post-process solid peak/min T, outlet bulk T, energy balance, and channel delta-P.
         let mut solid_min = f64::INFINITY;
         let mut solid_max = f64::NEG_INFINITY;
+        let mut solid_cells = 0usize;
         for (i, &t) in t_vec.iter().enumerate() {
             if !fluid_res.is_fluid[i] {
+                solid_cells += 1;
                 solid_min = solid_min.min(t);
                 solid_max = solid_max.max(t);
             }
         }
-        if !solid_min.is_finite() {
-            solid_min = problem.t_ref_k;
-            solid_max = problem.t_ref_k;
+        if solid_cells == 0 {
+            // A CHT study with no solid voxel has no solid temperature to report. The ambient
+            // temperature is never substituted for a quantity that does not exist.
+            return Err(BlocksError::IllPosed(
+                "conjugate heat transfer needs solid voxels inside the analysis domain, but the grid contains none".into(),
+            ));
         }
+        ensure_finite_scalar("solid minimum temperature", solid_min)?;
+        ensure_finite_scalar("solid maximum temperature", solid_max)?;
 
         let h2 = (g.voxel_size as f64).powi(2);
 
@@ -170,7 +191,8 @@ impl ChtSolver {
                             n_out += 1;
                             let (nx, ny, nz) = face_outward_normal(oface);
                             let u = fluid_res.velocity_m_s[idx];
-                            let u_out = (u[0] as f64 * nx + u[1] as f64 * ny + u[2] as f64 * nz).max(0.0);
+                            let u_out =
+                                (u[0] as f64 * nx + u[1] as f64 * ny + u[2] as f64 * nz).max(0.0);
                             let mc = problem.fluid_rho_cp_j_m3k * h2 * u_out;
                             mdot_cp_out += mc;
                             h_out += mc * (t_vec[idx] - t_in_ref);
@@ -201,60 +223,56 @@ impl ChtSolver {
             0.0
         };
 
+        for (name, v) in [
+            ("fluid outlet bulk temperature", fluid_outlet_bulk_temp_k),
+            ("energy balance error", energy_balance_err_pct),
+            ("pressure drop", pressure_drop_pa),
+            ("thermal resistance", thermal_resistance_k_w),
+            ("total heat input", diag.total_heat_in_w),
+        ] {
+            ensure_finite_scalar(name, v)?;
+        }
+
+        let energy_converged = is_converged(energy_residual, problem.energy_tolerance);
         let mut flags = fluid_res.confidence.physics_flags.clone();
-        if energy_residual > 1e-3 {
-            flags.push(PhysicsFlag {
-                code: "cht_energy_unconverged".into(),
-                severity: FlagSeverity::Warning,
-                message: format!("CHT energy residual {energy_residual:.2e} exceeded 1e-3"),
-            });
+        // The thin-wall flag is re-derived for this report from the same grid.
+        flags.retain(|f| f.code != blocks_core::FLAG_THIN_WALL);
+        if !energy_converged {
+            flags.push(PhysicsFlag::error(
+                "cht_energy_unconverged",
+                format!(
+                    "CHT energy solve stopped at rel_res={energy_residual:.2e} (tolerance {:.1e}) after {energy_iterations} iterations; temperatures are not a solution of the model.",
+                    problem.energy_tolerance
+                ),
+            ));
         }
         if energy_balance_err_pct > 5.0 {
-            flags.push(PhysicsFlag {
-                code: "cht_energy_imbalance".into(),
-                severity: FlagSeverity::Warning,
-                message: format!(
+            flags.push(PhysicsFlag::warning(
+                "cht_energy_imbalance",
+                format!(
                     "Global CHT energy balance delta is {energy_balance_err_pct:.1}% (Q_in={:.2} W, Q_out={:.2} W)",
                     diag.total_heat_in_w, h_out
                 ),
-            });
+            ));
+        }
+        if (n_in == 0 || n_out == 0) && diag.inlet_face.is_some() {
+            flags.push(PhysicsFlag::warning(
+                "cht_pressure_drop_unavailable",
+                "No fluid voxel was found on the inlet or outlet face; the reported pressure drop of 0 Pa is not a measurement.",
+            ));
         }
 
-        let grade = if flags.iter().any(|f| f.severity == FlagSeverity::Error) {
-            ConfidenceGrade::LowConfidenceEscalate
-        } else if flags.iter().any(|f| f.severity == FlagSeverity::Warning) {
-            ConfidenceGrade::DirectionalOnly
-        } else {
-            ConfidenceGrade::BallparkReliable
-        };
-
-        let confidence = ConfidenceReport {
-            overall_grade: grade,
-            estimated_uncertainty: EstimatedUncertainty {
-                primary_field_pct: Some(10.0),
-                peak_gradient_pct: Some(15.0),
-                method: "shared_grid_lbm_fv_cht".into(),
-            },
-            geometry_resolution: GeometryResolutionReport {
-                voxel_size_m: g.voxel_size,
-                active_bricks: g.stats.active_bricks,
-                active_voxels: g.stats.interior_solid_voxels
+        let confidence = ConfidenceReport::from_evidence(
+            // No discretisation-error estimate is computed for the coupled problem.
+            EstimatedUncertainty::not_estimated(),
+            g.resolution_report(
+                g.stats.interior_solid_voxels
                     + g.stats.cut_boundary_voxels
                     + g.stats.interior_fluid_voxels,
-                cut_voxels: g.stats.cut_boundary_voxels,
-                min_wall_voxels: None,
-                underresolved_regions: vec![],
-            },
-            physics_flags: flags,
-            omitted_physics: vec![
-                "thermal_radiation".into(),
-                "buoyancy_boussinesq".into(),
-            ],
-            ready_for_puzzle: ReadyForPuzzle {
-                recommended: true,
-                reason: "Verify thermal boundary layer Nu and fin-root gradients with body-fitted OpenFOAM/Elmer CHT in Puzzle.".into(),
-            },
-        };
+            ),
+            flags,
+            vec!["thermal_radiation".into(), "buoyancy_boussinesq".into()],
+        );
 
         let total_time_ms = t_total.elapsed().as_secs_f64() * 1e3;
         Ok(ChtResult {
@@ -271,6 +289,7 @@ impl ChtSolver {
             thermal_resistance_k_w,
             energy_iterations,
             energy_residual,
+            energy_converged,
             fluid_time_ms,
             energy_time_ms,
             total_time_ms,
@@ -438,15 +457,10 @@ mod tests {
                     face: DomainFace::XMax,
                     pressure_pa: 0.0,
                 },
-                FluidBc::Symmetry {
-                    face: DomainFace::YMin,
-                },
-                FluidBc::Symmetry {
-                    face: DomainFace::YMax,
-                },
-                FluidBc::Symmetry {
-                    face: DomainFace::ZMax,
-                },
+                // NOTE (N-6): this benchmark used to list `FluidBc::Symmetry` on y_min, y_max
+                // and z_max. The LBM kernels never read that variant, so those faces have always
+                // been plain no-slip channel walls; the solver now refuses the variant, and the
+                // three no-op entries are removed. The numerical gates below are unchanged.
             ],
             lbm_cfg,
         )
@@ -477,10 +491,8 @@ mod tests {
         let res = ChtSolver::solve(&grid, &hs, &cht_prob, None, gpu.as_ref(), None).unwrap();
 
         // 1. Exact global energy conservation: Q_out must match Q_in = 5.0 W within 2%!
-        let mdot_cp_theory = air.density_kg_m3
-            * air.specific_heat_j_kgk.unwrap()
-            * u_in
-            * (0.040 * 0.024);
+        let mdot_cp_theory =
+            air.density_kg_m3 * air.specific_heat_j_kgk.unwrap() * u_in * (0.040 * 0.024);
         let dt_bulk_theory = q_heater / mdot_cp_theory;
         let dt_bulk_sim = res.fluid_outlet_bulk_temp_k - t_in;
 
@@ -528,12 +540,19 @@ mod tests {
             res.fluid_heat_out_w
         );
         // 2. Physical solid heating, small internal Al gradient (high k_s!), and positive channel dP
-        assert!(dt_solid_sim > 15.0 && dt_solid_sim < 65.0, "dT_solid_sim={dt_solid_sim:.2} K");
+        assert!(
+            dt_solid_sim > 15.0 && dt_solid_sim < 65.0,
+            "dT_solid_sim={dt_solid_sim:.2} K"
+        );
         assert!(
             res.solid_max_temp_k - res.solid_min_temp_k < 10.0,
             "Aluminum heatsink should be nearly isothermal internally"
         );
-        assert!(res.pressure_drop_pa > 0.1, "expected positive channel dP, got {}", res.pressure_drop_pa);
+        assert!(
+            res.pressure_drop_pa > 0.1,
+            "expected positive channel dP, got {}",
+            res.pressure_drop_pa
+        );
         // 3. Coupled steady solve under 4.0 s acceptance gate!
         assert!(
             res.total_time_ms < 4000.0,

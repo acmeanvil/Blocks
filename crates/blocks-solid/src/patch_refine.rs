@@ -7,12 +7,16 @@
 //! in ~40–150 ms—dramatically sharpening peak stress accuracy without an 8× full-domain solve!
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use blocks_core::{Aabb, BlocksError, FeatureRegion, Hotspot, Result};
+use blocks_core::{
+    Aabb, BlocksError, FeatureRegion, Hotspot, Result, check_cancelled, ensure_finite_scalar,
+    is_unconverged,
+};
 use blocks_geometry::{GeometrySource, IntervalClass};
-use blocks_grid::{BrickGrid, DomainMode};
 use blocks_gpu::WgpuBackend;
+use blocks_grid::{BrickGrid, DomainMode};
 
 use crate::gmg::{SolidHierarchy, StructuralResult};
 use crate::model::StructuralProblem;
@@ -32,6 +36,11 @@ pub struct PatchRefinementResult {
     pub stress_delta_pct: f32,
     pub refined_hotspot: Hotspot,
     pub iterations: usize,
+    /// Relative residual of the fine patch PCG solve.
+    pub relative_residual: f64,
+    /// `true` only when the patch solve met its tolerance. An unconverged patch is returned as
+    /// `BlocksError::SolverFailure` by the refiner, so a returned result always has `true`.
+    pub converged: bool,
     pub solve_time_ms: f64,
 }
 
@@ -167,8 +176,37 @@ impl LocalPatchRefiner {
         coarse_result: &StructuralResult,
         hotspot_idx: usize,
         half_width_voxels: f32,
-        _gpu: Option<&WgpuBackend>,
+        gpu: Option<&WgpuBackend>,
     ) -> Result<PatchRefinementResult> {
+        Self::refine_hotspot_cancellable(
+            coarse_grid,
+            source,
+            problem,
+            coarse_result,
+            hotspot_idx,
+            half_width_voxels,
+            gpu,
+            None,
+        )
+    }
+
+    /// [`Self::refine_hotspot`] with cooperative cancellation (polled every patch PCG iteration).
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_hotspot_cancellable(
+        coarse_grid: &BrickGrid,
+        source: &dyn GeometrySource,
+        problem: &StructuralProblem,
+        coarse_result: &StructuralResult,
+        hotspot_idx: usize,
+        half_width_voxels: f32,
+        _gpu: Option<&WgpuBackend>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PatchRefinementResult> {
+        if !coarse_result.converged {
+            return Err(BlocksError::SolverFailure(
+                "cannot refine a hotspot of an unconverged global solve".into(),
+            ));
+        }
         let hs = coarse_result.hotspots.get(hotspot_idx).ok_or_else(|| {
             BlocksError::InvalidParameter(format!(
                 "hotspot index {hotspot_idx} out of bounds (len {})",
@@ -191,7 +229,7 @@ impl LocalPatchRefiner {
                 pmax[ax] = (hs.position_m[ax] + hw).min(b.max[ax] + h_c);
             }
         }
-        Self::refine_box(
+        Self::refine_box_cancellable(
             coarse_grid,
             source,
             problem,
@@ -199,6 +237,7 @@ impl LocalPatchRefiner {
             Aabb::new(pmin, pmax),
             hs.rank,
             hs.value_si,
+            cancel,
         )
     }
 
@@ -213,6 +252,31 @@ impl LocalPatchRefiner {
         hotspot_rank: usize,
         coarse_peak_vm_pa: f64,
     ) -> Result<PatchRefinementResult> {
+        Self::refine_box_cancellable(
+            coarse_grid,
+            source,
+            problem,
+            coarse_result,
+            patch_bounds,
+            hotspot_rank,
+            coarse_peak_vm_pa,
+            None,
+        )
+    }
+
+    /// [`Self::refine_box`] with cooperative cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_box_cancellable(
+        coarse_grid: &BrickGrid,
+        source: &dyn GeometrySource,
+        problem: &StructuralProblem,
+        coarse_result: &StructuralResult,
+        patch_bounds: Aabb,
+        hotspot_rank: usize,
+        coarse_peak_vm_pa: f64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PatchRefinementResult> {
+        check_cancelled(cancel, "before patch refinement")?;
         let t0 = Instant::now();
         let h_c = coarse_grid.voxel_size;
         let h_f = 0.5 * h_c;
@@ -398,13 +462,23 @@ impl LocalPatchRefiner {
         }
 
         // 4. Solve fine h/2 patch via Hybrid GMG-PCG!
-        let (mut u_fine, iters, _rel_res) = hier.solve_pcg(
+        let patch_tol = problem.relative_tolerance.min(1e-3);
+        let (mut u_fine, outcome) = hier.solve_pcg(
             &hier.rhs,
             Some(&init_u),
-            problem.relative_tolerance.min(1e-3),
+            patch_tol,
             problem.max_iterations,
             None,
+            cancel,
         )?;
+        let iters = outcome.iterations;
+        // Propagate the inner residual: a patch that did not converge has no refined stress.
+        if is_unconverged(outcome.relative_residual, patch_tol) {
+            return Err(BlocksError::SolverFailure(format!(
+                "h/2 patch solve for hotspot {hotspot_rank} stopped at rel_res={:.2e} (tolerance {patch_tol:.1e}) after {iters} iterations",
+                outcome.relative_residual
+            )));
+        }
         for i in 0..n_dofs {
             if hier.levels[0].constrained[i] {
                 u_fine[i] = hier.u_dirichlet[i];
@@ -432,22 +506,16 @@ impl LocalPatchRefiner {
         let refined_hs = fine_hotspots
             .into_iter()
             .find(|h| is_interior_valid(h.position_m))
-            .unwrap_or(Hotspot {
-                rank: hotspot_rank,
-                quantity: "von_mises_pa".into(),
-                value_si: coarse_peak_vm_pa,
-                position_m: [
-                    0.5 * (patch_bounds.min[0] + patch_bounds.max[0]),
-                    0.5 * (patch_bounds.min[1] + patch_bounds.max[1]),
-                    0.5 * (patch_bounds.min[2] + patch_bounds.max[2]),
-                ],
-                suggested_refine_radius_m: 3.0 * h_f,
-                region_id: 0,
-                region_name: None,
-                entity_ref: None,
-            });
+            // No fine hotspot inside the Saint-Venant-valid window means the patch produced no
+            // usable refined stress. Returning the coarse peak here would report a refinement
+            // with a 0% change that never happened.
+            .ok_or_else(|| {
+                BlocksError::SolverFailure(format!(
+                    "h/2 patch for hotspot {hotspot_rank} has no stress sample at least {margin:.3e} m inside its cut faces; the patch is too small to refine this hotspot"
+                ))
+            })?;
 
-        let fine_peak = refined_hs.value_si;
+        let fine_peak = ensure_finite_scalar("refined patch peak von Mises", refined_hs.value_si)?;
         let stress_delta_pct =
             ((fine_peak - coarse_peak_vm_pa).abs() / fine_peak.max(1.0) * 100.0) as f32;
         let solve_time_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -466,6 +534,8 @@ impl LocalPatchRefiner {
                 ..refined_hs
             },
             iterations: iters,
+            relative_residual: outcome.relative_residual,
+            converged: true,
             solve_time_ms,
         })
     }
@@ -474,9 +544,9 @@ impl LocalPatchRefiner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blocks_core::{FeatureRegion, Material};
     use crate::gmg::StructuralSolver;
     use crate::model::StructuralBc;
+    use blocks_core::{FeatureRegion, Material};
 
     /// Plate with central circular hole (Kirsch benchmark, D/W = 0.2, Roark K_t = 3.14).
     struct PlateWithHoleSdf {
@@ -495,9 +565,21 @@ mod tests {
                 half_t: 0.004,
                 hole_r: 0.006,
                 regions: vec![
-                    FeatureRegion { id: 1, name: "x_min".into(), entity_ref: Some("b1:F01".into()) },
-                    FeatureRegion { id: 2, name: "x_max".into(), entity_ref: Some("b1:F02".into()) },
-                    FeatureRegion { id: 3, name: "hole_wall".into(), entity_ref: Some("b1:F03".into()) },
+                    FeatureRegion {
+                        id: 1,
+                        name: "x_min".into(),
+                        entity_ref: Some("b1:F01".into()),
+                    },
+                    FeatureRegion {
+                        id: 2,
+                        name: "x_max".into(),
+                        entity_ref: Some("b1:F02".into()),
+                    },
+                    FeatureRegion {
+                        id: 3,
+                        name: "hole_wall".into(),
+                        entity_ref: Some("b1:F03".into()),
+                    },
                 ],
             }
         }
@@ -515,9 +597,12 @@ mod tests {
         }
         fn classify_aabb(&self, aabb: Aabb, margin: f32) -> IntervalClass {
             let b = self.bounds().padded(margin);
-            if aabb.max[0] < b.min[0] || aabb.min[0] > b.max[0]
-                || aabb.max[1] < b.min[1] || aabb.min[1] > b.max[1]
-                || aabb.max[2] < b.min[2] || aabb.min[2] > b.max[2]
+            if aabb.max[0] < b.min[0]
+                || aabb.min[0] > b.max[0]
+                || aabb.max[1] < b.min[1]
+                || aabb.min[1] > b.max[1]
+                || aabb.max[2] < b.min[2]
+                || aabb.min[2] > b.max[2]
             {
                 IntervalClass::CompletelyOutside
             } else {
@@ -529,7 +614,8 @@ mod tests {
                 let dx = p[0].abs() - self.half_len;
                 let dy = p[1].abs() - self.half_w;
                 let dz = p[2].abs() - self.half_t;
-                let box_d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2) + dz.max(0.0).powi(2)).sqrt()
+                let box_d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2) + dz.max(0.0).powi(2))
+                    .sqrt()
                     + dx.max(dy).max(dz).min(0.0);
                 let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
                 let hole_d = self.hole_r - r; // positive inside hole (subtracted from plate)
@@ -542,22 +628,30 @@ mod tests {
         fn tag_boundary_voxels(
             &self,
             points: &[[f32; 3]],
-            _normals: &[[f32; 3]],
+            normals: &[[f32; 3]],
             voxel_size: f32,
             out_tags: &mut [u16],
         ) {
+            // A voxel belongs to an end face or the hole wall only when it is within tolerance of
+            // that surface AND its normal is dominated by that surface's normal. (Tagging
+            // everything within 1.1 h of the end plane also swept in the strips of the four
+            // lateral faces, which on this 8 mm plate hold almost as much area as the end face;
+            // the area-conservative traction then pulled on them too.)
+            const MIN_ALIGNMENT: f32 = 0.7;
             let tol = 1.1 * voxel_size;
-            for (p, tag) in points.iter().zip(out_tags.iter_mut()) {
-                let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
-                if (p[0] + self.half_len).abs() < tol {
-                    *tag = 1;
-                } else if (p[0] - self.half_len).abs() < tol {
-                    *tag = 2;
-                } else if (r - self.hole_r).abs() < tol {
-                    *tag = 3;
+            for ((p, n), tag) in points.iter().zip(normals).zip(out_tags.iter_mut()) {
+                let r = (p[0] * p[0] + p[1] * p[1]).sqrt().max(1e-12);
+                // The plate's outward normal on the hole wall points at the hole axis.
+                let n_hole = -(n[0] * p[0] + n[1] * p[1]) / r;
+                *tag = if (p[0] + self.half_len).abs() < tol && -n[0] >= MIN_ALIGNMENT {
+                    1
+                } else if (p[0] - self.half_len).abs() < tol && n[0] >= MIN_ALIGNMENT {
+                    2
+                } else if (r - self.hole_r).abs() < tol && n_hole >= MIN_ALIGNMENT {
+                    3
                 } else {
-                    *tag = 0;
-                }
+                    0
+                };
             }
         }
     }
@@ -584,6 +678,7 @@ mod tests {
         // 1. Fast coarse global solve (h = 2 mm)
         let coarse_res = StructuralSolver::solve(&coarse_grid, &prob, None, None).unwrap();
         let kt_coarse = coarse_res.peak_von_mises_pa / sigma_nom;
+        #[allow(clippy::approx_constant)] // a stress-concentration factor, not pi
         let kt_roark = 3.14;
         let err_coarse = (kt_coarse - kt_roark).abs() / kt_roark * 100.0;
 

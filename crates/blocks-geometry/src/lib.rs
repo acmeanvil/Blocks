@@ -6,10 +6,16 @@ pub mod fidget_source;
 pub mod mesh_source;
 pub mod primitives;
 
-use blocks_core::{Aabb, FeatureRegion};
+use blocks_core::{Aabb, FeatureRegion, PhysicsFlag, Result};
 
-pub use fidget_source::{FeatureSdf, FidgetSource};
-pub use mesh_source::MeshSource;
+pub use fidget_source::{
+    FeatureSdf, FidgetSource, MAX_SCRIPT_BYTES, SCRIPT_MAX_ARRAY_LEN, SCRIPT_MAX_MAP_LEN,
+    SCRIPT_MAX_OPERATIONS, SCRIPT_MAX_STRING_BYTES, eval_geometry_script,
+};
+pub use mesh_source::{
+    FLAG_GEOMETRY_SCALE_IMPLAUSIBLE, FLAG_MESH_NOT_WATERTIGHT, MAX_3MF_MODEL_BYTES,
+    MAX_MESH_FILE_BYTES, MAX_MESH_TRIANGLES, MeshSource,
+};
 pub use primitives::{BoxSdf, CylinderSdf, GyroidBoxSdf, SphereSdf};
 
 /// Coarse classification of an axis-aligned box (typically one `8³` brick plus halo margin).
@@ -85,6 +91,25 @@ pub trait GeometrySource: Send + Sync {
                 out_normals[i] = [0.0, 0.0, 1.0];
             }
         }
+    }
+
+    /// Check that the source can be solved at all (finite, ordered bounds; a solid that does
+    /// not reach through its bounds; ...). `BrickGrid::build` calls this before allocating.
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The first SDF evaluation failure since the source was created, if any. A batch whose
+    /// evaluation failed is filled with NaN; the grid build turns this into an error instead of
+    /// meshing garbage.
+    fn evaluation_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Non-fatal findings from ingesting the geometry (a mesh that is not watertight, a size
+    /// that suggests a unit mistake). The engine attaches them to every `ConfidenceReport`.
+    fn ingestion_flags(&self) -> Vec<PhysicsFlag> {
+        Vec::new()
     }
 
     /// Named boundary/body feature regions (`id >= 1`; `0` is reserved for untagged wall/interior).

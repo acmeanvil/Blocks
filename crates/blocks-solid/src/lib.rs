@@ -4,6 +4,7 @@
 
 pub mod agfem;
 pub mod element;
+pub mod estimate;
 pub mod gmg;
 pub mod gpu;
 pub mod modal;
@@ -11,10 +12,17 @@ pub mod model;
 pub mod patch_refine;
 pub mod stress;
 
+#[cfg(test)]
+mod robustness_tests;
+
 pub use agfem::{AgfemStats, AgfemStructuralSolver};
 pub use element::C3d8iReferenceElement;
+pub use estimate::{
+    METHOD_TWO_LEVEL_2H, TwoLevelStructuralEstimate, two_level_structural_estimate,
+    two_level_structural_estimate_with,
+};
 pub use gmg::{StructuralResult, StructuralSolver};
-pub use modal::{ModalResult, ModeSummary};
+pub use modal::{MAX_MODAL_MODES, ModalResult, ModalSolver, ModeSummary};
 pub use model::{StructuralBc, StructuralProblem};
 pub use patch_refine::{LocalPatchRefiner, PatchRefinementResult};
 pub use stress::{ElementStress, StressRecovery};

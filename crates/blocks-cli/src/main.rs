@@ -1,34 +1,43 @@
 //! `blocks` CLI: unified command-line interface for inline engineering analysis,
-//! Puzzle ADR 0101 validation/export, `blocksd` serving, and `blocks-mcp` agent integration.
+//! design-package validation (geometry input), study-bundle export for inspection, `blocksd`
+//! serving, and `blocks-mcp` agent integration.
+//!
+//! A study bundle is a folder for inspecting a result (ParaView, a spreadsheet, a script). It is
+//! not an import format for any other application; the route to high-fidelity analysis is
+//! Sprint's native project export.
+//!
+//! `blocks serve` and `blocks mcp` are thin wrappers over the same implementations the
+//! `blocksd` and `blocks-mcp` binaries use, so there is exactly one daemon and one MCP server.
 
 use std::fs;
-use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
 
 use blocks_core::{Aabb, Feature, Physics, SolverSettings, StudySpec};
 use blocks_engine::{LoadGeometryRequest, Session, SolveOptions};
-use blocks_mcp::{McpServer, resolve_material_arg};
-use blocks_puzzle::validate_package;
-use blocksd::{DaemonState, HttpServerHandle, IpcServerHandle, ShmPool, default_socket_path};
+use blocks_mcp::resolve_material_arg;
+use blocks_puzzle::{ExportPolicy, check_export_destination, validate_package};
+use blocksd::daemon::{self, ParsedArgs};
+use blocksd::paths::{ContainedExport, export_contained};
+use blocksd::{default_runtime_dir, default_socket_path, default_token_path};
 use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StudyBundleFile {
     geometry: LoadGeometryRequest,
     study: StudyFileSpec,
     #[serde(default)]
     solve_options: SolveOptions,
+    /// Folder to write the study bundle (inspection export) into.
     #[serde(default)]
-    export_puzzle_dir: Option<PathBuf>,
+    export_bundle_dir: Option<PathBuf>,
     #[serde(default = "default_true")]
     write_vti: bool,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StudyFileSpec {
     name: String,
     physics: Physics,
@@ -54,11 +63,14 @@ fn print_help() {
     eprintln!(
         "blocks v{} — Fast inline engineering analysis engine (Structural, Thermal, LBM Fluids, CHT)\n\n\
          Usage:\n\
-           blocks info                                        Show compute backend & material presets\n\
-           blocks solve <study.json>                          Run a declarative JSON study bundle\n\
-           blocks check-package <dir>                         Validate a Puzzle ADR 0101 Design Package\n\
-           blocks mcp [--socket PATH] [--memory-mb N]         Start MCP stdio server for AI agents\n\
-           blocks serve [--socket PATH] [--http HOST:PORT]    Run the persistent blocksd daemon",
+           blocks info                                   Show compute backend, runtime paths & material presets\n\
+           blocks solve <study.json> [--overwrite-export] Run a declarative JSON study bundle\n\
+           blocks check-package <dir>                    Validate a design package used as geometry input\n\
+           blocks mcp [options]                          Start the MCP stdio server (see: blocks mcp --help)\n\
+           blocks serve [options]                        Run the blocksd daemon (see: blocks serve --help)\n\n\
+         `export_bundle_dir` in a study file writes a study bundle: a folder for inspecting the\n\
+         result (ParaView VTI, CSV, JSON). No application imports it; hand a design to a\n\
+         high-fidelity solver through Sprint's native project export.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -75,8 +87,13 @@ fn main() {
             let sess = Session::new(512 * 1024 * 1024);
             let info = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
+                "api_version": blocksd::rpc::API_VERSION,
+                "capabilities_hash": blocksd::capabilities_hash(),
+                "capabilities": blocksd::capabilities_document(),
                 "backend": sess.backend_name(),
+                "runtime_dir": default_runtime_dir(),
                 "default_socket": default_socket_path(),
+                "default_token_file": default_token_path(),
                 "material_presets": [
                     "structural_steel",
                     "aluminum_6061_t6",
@@ -95,8 +112,24 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&info).unwrap());
         }
         "solve" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("Usage: blocks solve <study.json>");
+            let mut path: Option<&String> = None;
+            let mut overwrite_export = false;
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--overwrite-export" => overwrite_export = true,
+                    flag if flag.starts_with("--") => {
+                        eprintln!("unknown flag for blocks solve: {flag}");
+                        std::process::exit(2);
+                    }
+                    _ if path.is_none() => path = Some(a),
+                    extra => {
+                        eprintln!("unexpected argument for blocks solve: {extra}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let Some(path) = path else {
+                eprintln!("Usage: blocks solve <study.json> [--overwrite-export]");
                 std::process::exit(2);
             };
             let raw = fs::read_to_string(path).unwrap_or_else(|e| {
@@ -140,8 +173,35 @@ fn main() {
                 bundle.study.fluid_domain_max_m,
             ) {
                 (Some(mn), Some(mx)) => Some(Aabb::new(mn, mx)),
-                _ => None,
+                (None, None) => None,
+                _ => {
+                    eprintln!("fluid_domain_min_m and fluid_domain_max_m must be given together");
+                    std::process::exit(1);
+                }
             };
+
+            // Resolve and check the export destination before spending time on the solve.
+            let export_dest = bundle.export_bundle_dir.as_ref().map(|dir| {
+                let abs = std::path::absolute(dir).unwrap_or_else(|e| {
+                    eprintln!("invalid export_bundle_dir {}: {e}", dir.display());
+                    std::process::exit(1);
+                });
+                if let Err(e) = check_export_destination(
+                    &abs,
+                    ExportPolicy {
+                        overwrite_existing: overwrite_export,
+                    },
+                ) {
+                    eprintln!(
+                        "study bundle export refused: {e} (pass --overwrite-export to allow it)"
+                    );
+                    std::process::exit(1);
+                }
+                ContainedExport {
+                    out_dir: abs,
+                    overwrite: overwrite_export,
+                }
+            });
 
             let mut sess = Session::new(1024 * 1024 * 1024);
             let model = sess.load_geometry(bundle.geometry).unwrap_or_else(|e| {
@@ -160,17 +220,17 @@ fn main() {
                     eprintln!("solve failed: {e}");
                     std::process::exit(1);
                 });
-            let exported = bundle.export_puzzle_dir.as_ref().map(|dir| {
-                sess.export_puzzle(&study.study_id, dir, None, bundle.write_vti)
+            let exported = export_dest.as_ref().map(|dest| {
+                export_contained(&sess, dest, &study.study_id, None, bundle.write_vti)
                     .unwrap_or_else(|e| {
-                        eprintln!("puzzle export failed: {e}");
+                        eprintln!("study bundle export failed: {e}");
                         std::process::exit(1);
                     })
             });
             let out = serde_json::json!({
                 "model": model,
                 "solve": summary,
-                "exported_puzzle": exported
+                "study_bundle": exported
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
         }
@@ -184,85 +244,22 @@ fn main() {
                     println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
                 }
                 Err(e) => {
-                    eprintln!("invalid ADR 0101 package: {e}");
+                    eprintln!("invalid design package: {e}");
                     std::process::exit(1);
                 }
             }
         }
-        "mcp" => {
-            let mut socket_path: Option<PathBuf> = None;
-            let mut memory_mb: usize = 1024;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--socket" if i + 1 < args.len() => {
-                        socket_path = Some(PathBuf::from(&args[i + 1]));
-                        i += 2;
-                    }
-                    "--memory-mb" if i + 1 < args.len() => {
-                        memory_mb = args[i + 1].parse().unwrap_or(1024);
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
+        "mcp" => std::process::exit(blocks_mcp::cli::run("blocks mcp", &args[1..])),
+        "serve" => match daemon::parse_args(&args[1..]) {
+            Ok(ParsedArgs::Help) => println!("{}", daemon::usage("blocks serve")),
+            Ok(ParsedArgs::Run(config)) => {
+                std::process::exit(daemon::run("blocks serve", *config));
             }
-            let mut server = match socket_path {
-                Some(p) => McpServer::remote_socket(&p).unwrap_or_else(|e| {
-                    eprintln!("failed connecting to blocksd: {e}");
-                    std::process::exit(1);
-                }),
-                None => McpServer::local(memory_mb * 1024 * 1024),
-            };
-            let stdin = io::stdin();
-            let stdout = io::stdout();
-            if let Err(e) = server.run_stdio(stdin.lock(), stdout.lock()) {
-                eprintln!("mcp error: {e}");
-                std::process::exit(1);
+            Err(e) => {
+                eprintln!("blocks serve: {e}\n\n{}", daemon::usage("blocks serve"));
+                std::process::exit(2);
             }
-        }
-        "serve" => {
-            let mut socket_path = default_socket_path();
-            let mut http_addr: Option<String> = Some("127.0.0.1:27184".into());
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--socket" if i + 1 < args.len() => {
-                        socket_path = PathBuf::from(&args[i + 1]);
-                        i += 2;
-                    }
-                    "--http" if i + 1 < args.len() => {
-                        http_addr = if args[i + 1] == "none" {
-                            None
-                        } else {
-                            Some(args[i + 1].clone())
-                        };
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
-            }
-            let shm_path =
-                std::env::temp_dir().join(format!("blocks-shm-{}.bin", std::process::id()));
-            let sess = Session::new(1024 * 1024 * 1024);
-            let backend = sess.backend_name();
-            let shm = ShmPool::create(&shm_path, 64 * 1024 * 1024).unwrap();
-            let state = DaemonState::new(sess, shm);
-            let _ipc = IpcServerHandle::spawn(&socket_path, Arc::clone(&state)).unwrap();
-            let _http = http_addr
-                .as_deref()
-                .map(|a| HttpServerHandle::spawn(a, Arc::clone(&state)).unwrap());
-            eprintln!(
-                "blocks serve ready (backend: {backend}, socket: {}, http: {})",
-                socket_path.display(),
-                _http
-                    .as_ref()
-                    .map(|h| h.addr().to_string())
-                    .unwrap_or_else(|| "disabled".into())
-            );
-            loop {
-                thread::sleep(Duration::from_secs(1));
-            }
-        }
+        },
         other => {
             eprintln!("unknown subcommand '{other}'");
             print_help();

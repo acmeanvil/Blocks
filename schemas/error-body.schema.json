@@ -1,0 +1,30 @@
+{
+  "$id": "https://blocks.invalid/schemas/v3/error-body.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of every failed HTTP response. Failures raised by the HTTP layer itself (bad framing,\nauthentication, unknown route) carry no JSON-RPC `code`; failures of a request that reached\nthe dispatcher carry all of [`RpcError`].",
+  "properties": {
+    "code": {
+      "description": "JSON-RPC error code; absent on HTTP-layer refusals.",
+      "format": "int32",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "data": true,
+    "error_code": {
+      "description": "Stable machine-readable code.",
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "error_code",
+    "message"
+  ],
+  "title": "ErrorBody",
+  "type": "object",
+  "x-blocks-api-version": 3
+}

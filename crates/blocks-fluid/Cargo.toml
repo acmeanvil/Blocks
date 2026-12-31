@@ -14,3 +14,6 @@ blocks-grid.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
 wgpu.workspace = true
+
+[lints]
+workspace = true

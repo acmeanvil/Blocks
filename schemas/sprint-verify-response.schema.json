@@ -1,0 +1,403 @@
+{
+  "$defs": {
+    "InterpretedBc": {
+      "description": "How Blocks interpreted one Sprint boundary condition (all values in SI).",
+      "properties": {
+        "blocks_feature": {
+          "description": "The Blocks feature it was solved as.",
+          "enum": [
+            "fixed",
+            "force",
+            "pressure",
+            "displacement"
+          ],
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "note": {
+          "description": "Present when the Blocks model of this kind is an approximation the caller should know about.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sprint_kind": {
+          "description": "The kind exactly as Sprint sent it.",
+          "type": "string"
+        },
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "units_si": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "SI unit of each key of `values_si`.",
+          "type": "object"
+        },
+        "values_si": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "description": "SI values handed to the solver (`x`/`y`/`z` in N or m, `p` in Pa).",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "sprint_kind",
+        "blocks_feature",
+        "targets",
+        "values_si",
+        "units_si"
+      ],
+      "type": "object"
+    },
+    "SprintFaceAnchor": {
+      "additionalProperties": false,
+      "description": "Geometric signature of one face, in the manifest's length unit. Blocks does not interpret\nit beyond checking that it is finite: it is returned unchanged with every hotspot on that\nface, so the client can find the face again after its model was regenerated.",
+      "properties": {
+        "area": {
+          "description": "Face area in `units.length` squared.",
+          "format": "double",
+          "type": "number"
+        },
+        "centroid": {
+          "description": "Face centroid in `units.length`.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "normal": {
+          "description": "Area-weighted mean outward normal (need not be unit length).",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "centroid",
+        "area",
+        "normal"
+      ],
+      "type": "object"
+    },
+    "SprintHotspotSummary": {
+      "description": "Compact hotspot summary mapped back to Sprint `EntityRef` face IDs.",
+      "properties": {
+        "anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SprintFaceAnchor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The request's anchor for `entity_ref`, unchanged; `null` when none was sent."
+        },
+        "entity_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position_mm": {
+          "description": "Hotspot position in mm.",
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "rank": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "region_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stress_mpa": {
+          "description": "Von Mises stress at the hotspot in MPa.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "rank",
+        "stress_mpa",
+        "position_mm"
+      ],
+      "type": "object"
+    },
+    "SprintMaterialUsed": {
+      "description": "The single material Blocks actually solved with, and the Sprint bodies that declared it.",
+      "properties": {
+        "E_mpa": {
+          "description": "Young's modulus in MPa.",
+          "format": "double",
+          "type": "number"
+        },
+        "bodies": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nu": {
+          "format": "double",
+          "type": "number"
+        },
+        "rho_kg_m3": {
+          "description": "Density in kg/m^3.",
+          "format": "double",
+          "type": "number"
+        },
+        "yield_mpa": {
+          "description": "Yield strength in MPa.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "bodies",
+        "name",
+        "E_mpa",
+        "nu",
+        "rho_kg_m3"
+      ],
+      "type": "object"
+    },
+    "SprintResultUnits": {
+      "description": "Units of the scalar results in a [`SprintVerifyResponse`] (fixed; echoed so a client never\nhas to assume them).",
+      "properties": {
+        "displacement": {
+          "type": "string"
+        },
+        "position": {
+          "type": "string"
+        },
+        "stress": {
+          "type": "string"
+        },
+        "time": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stress",
+        "displacement",
+        "position",
+        "time"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://blocks.invalid/schemas/v3/sprint-verify-response.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Response of `POST /v1/sprint/verify`.\n\nResult scalars are `null` when the solver did not produce them; they are never defaulted to\nzero. A non-finite result is not representable here: the daemon returns a structured\nsolver-failure error instead.",
+  "properties": {
+    "client_job_id": {
+      "description": "The `client_job_id` of the request, when one was given.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "confidence": {
+      "description": "Confidence report; `confidence.escalation` says whether a full-fidelity solve is advised.",
+      "properties": {
+        "escalation": {
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "recommended": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "recommended",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "estimated_uncertainty": {
+          "properties": {
+            "method": {
+              "type": "string"
+            },
+            "peak_gradient_pct": {
+              "description": "Estimated discretisation error of the peak gradient quantity, percent",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "primary_field_pct": {
+              "description": "Estimated discretisation error of the primary field, percent",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method"
+          ],
+          "type": "object"
+        },
+        "geometry_resolution": {
+          "properties": {
+            "voxel_size_m": {
+              "description": "Voxel size in metres",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "omitted_physics": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "overall_grade": {
+          "description": "ballpark_reliable, directional_only or low_confidence_escalate",
+          "type": "string"
+        },
+        "physics_flags": {
+          "items": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "severity": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "severity",
+              "message"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "overall_grade",
+        "escalation"
+      ],
+      "type": "object"
+    },
+    "deprecations": {
+      "description": "Human-readable notices about request fields that are accepted but no longer honoured.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "hotspots": {
+      "items": {
+        "$ref": "#/$defs/SprintHotspotSummary"
+      },
+      "type": "array"
+    },
+    "interpreted_boundary_conditions": {
+      "description": "Every boundary condition as Blocks interpreted and applied it.",
+      "items": {
+        "$ref": "#/$defs/InterpretedBc"
+      },
+      "type": "array"
+    },
+    "material_used": {
+      "$ref": "#/$defs/SprintMaterialUsed",
+      "description": "The material actually used for the solve."
+    },
+    "max_disp_mm": {
+      "description": "Largest displacement magnitude in mm.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "max_stress_mpa": {
+      "description": "Peak von Mises stress in MPa.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "min_safety_factor": {
+      "description": "Yield strength over peak von Mises stress (dimensionless).",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "model_id": {
+      "type": "string"
+    },
+    "solve_time_ms": {
+      "description": "Wall-clock solve time in ms.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "study_id": {
+      "type": "string"
+    },
+    "units": {
+      "$ref": "#/$defs/SprintResultUnits",
+      "description": "Units of the scalar result fields of this response."
+    }
+  },
+  "required": [
+    "model_id",
+    "study_id",
+    "hotspots",
+    "confidence",
+    "material_used",
+    "interpreted_boundary_conditions",
+    "units"
+  ],
+  "title": "SprintVerifyResponse",
+  "type": "object",
+  "x-blocks-api-version": 3
+}

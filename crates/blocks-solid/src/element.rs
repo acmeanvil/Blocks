@@ -341,6 +341,10 @@ mod tests {
             sig_top[0],
             exact_sxx
         );
-        assert!(sig_top[3].abs() < 1e-3, "parasitic shear stress must be zero: {}", sig_top[3]);
+        assert!(
+            sig_top[3].abs() < 1e-3,
+            "parasitic shear stress must be zero: {}",
+            sig_top[3]
+        );
     }
 }

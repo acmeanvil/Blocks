@@ -10,7 +10,9 @@
 //! the M-matrix property at every coarse level (`2h, 4h, 8h`), yielding rapid convergence even
 //! when `k_s / k_f > 10^4` (copper/aluminum heatsink in air)!
 
-use blocks_core::{BlocksError, Result};
+use std::sync::atomic::AtomicBool;
+
+use blocks_core::{BlocksError, Result, check_cancelled, ensure_finite_f64, is_converged};
 use blocks_fluid::{DomainFace, FluidResult};
 use blocks_grid::{BRICK_DIM, BRICK_VOL, BrickGrid, EMPTY_BRICK, unpack_region_id};
 use rayon::prelude::*;
@@ -114,12 +116,24 @@ impl EnergyLevel {
                         if !is_solid(idx) {
                             continue;
                         }
-                        if gx == gx_min { face_solid_counts[0] += 1; }
-                        if gx == gx_max { face_solid_counts[1] += 1; }
-                        if gy == gy_min { face_solid_counts[2] += 1; }
-                        if gy == gy_max { face_solid_counts[3] += 1; }
-                        if gz == gz_min { face_solid_counts[4] += 1; }
-                        if gz == gz_max { face_solid_counts[5] += 1; }
+                        if gx == gx_min {
+                            face_solid_counts[0] += 1;
+                        }
+                        if gx == gx_max {
+                            face_solid_counts[1] += 1;
+                        }
+                        if gy == gy_min {
+                            face_solid_counts[2] += 1;
+                        }
+                        if gy == gy_max {
+                            face_solid_counts[3] += 1;
+                        }
+                        if gz == gz_min {
+                            face_solid_counts[4] += 1;
+                        }
+                        if gz == gz_max {
+                            face_solid_counts[5] += 1;
+                        }
                     }
                 }
             }
@@ -135,7 +149,9 @@ impl EnergyLevel {
         let mut outlet_face: Option<DomainFace> = None;
         for bc in &problem.thermal_bcs {
             match *bc {
-                ChtThermalBc::InletTemperature { face, temp_k } => inlet_face = Some((face, temp_k)),
+                ChtThermalBc::InletTemperature { face, temp_k } => {
+                    inlet_face = Some((face, temp_k))
+                }
                 ChtThermalBc::Outlet { face } => outlet_face = Some(face),
                 _ => {}
             }
@@ -164,7 +180,14 @@ impl EnergyLevel {
                         let mut cell_nb = [u32::MAX; 6];
 
                         for (dir, &(dx, dy, dz)) in DIRS.iter().enumerate() {
-                            if let Some(j) = neighbor_cell(grid, BRICK_DIM, b, lx as i32 + dx, ly as i32 + dy, lz as i32 + dz) {
+                            if let Some(j) = neighbor_cell(
+                                grid,
+                                BRICK_DIM,
+                                b,
+                                lx as i32 + dx,
+                                ly as i32 + dy,
+                                lz as i32 + dz,
+                            ) {
                                 cell_nb[dir] = j as u32;
                                 let solid_j = is_solid(j);
                                 let kj = if solid_j { k_s } else { k_f };
@@ -172,7 +195,8 @@ impl EnergyLevel {
                                 // Exact sub-voxel series thermal conductance across solid-fluid interfaces,
                                 // harmonic mean elsewhere!
                                 let g_ij = if solid_i != solid_j {
-                                    let phi_s = if solid_i { grid.phi[idx] } else { grid.phi[j] } as f64;
+                                    let phi_s =
+                                        if solid_i { grid.phi[idx] } else { grid.phi[j] } as f64;
                                     let ds = (-phi_s).clamp(0.05 * h, 0.95 * h);
                                     let df = (h - ds).max(0.05 * h);
                                     h2 / (ds / k_s + df / k_f)
@@ -207,7 +231,8 @@ impl EnergyLevel {
                             && is_on_face(gx, gy, gz, iface)
                         {
                             let (nx, ny, nz) = face_inward_normal(iface);
-                            let u_in = (ui[0] as f64 * nx + ui[1] as f64 * ny + ui[2] as f64 * nz).max(0.0);
+                            let u_in = (ui[0] as f64 * nx + ui[1] as f64 * ny + ui[2] as f64 * nz)
+                                .max(0.0);
                             let c_in = rho_cp * h2 * u_in + 2.0 * k_f * h;
                             d_sum += c_in;
                             rhs[idx] += c_in * (t_in - t_ref);
@@ -359,7 +384,8 @@ impl EnergyLevel {
                 for fy in 0..fine_dim {
                     for fx in 0..fine_dim {
                         let fi = fbase + fx + fine_dim * (fy + fine_dim * fz);
-                        let ci = b * cv + (fx / 2) + coarse_dim * ((fy / 2) + coarse_dim * (fz / 2));
+                        let ci =
+                            b * cv + (fx / 2) + coarse_dim * ((fy / 2) + coarse_dim * (fz / 2));
                         diag[ci] += self.diag[fi];
                         for d in 0..6 {
                             let j = self.nb_idx[fi][d];
@@ -510,6 +536,11 @@ impl EnergyGmgHierarchy {
     }
 
     /// Solve `A * T = rhs` using right-preconditioned `BiCGSTAB` with exact-Galerkin GMG V-cycles.
+    ///
+    /// Returns `(solution, iterations, relative_residual)`. A non-finite right-hand side,
+    /// iterate or residual is `BlocksError::NonFiniteResult`; the cancel flag is polled once
+    /// per iteration. A zero right-hand side is solved exactly (`x = t_init`, residual 0)
+    /// instead of being reported as unconverged.
     pub fn solve_bicgstab(
         &self,
         grid: &BrickGrid,
@@ -517,8 +548,10 @@ impl EnergyGmgHierarchy {
         t_init: f64,
         rel_tol: f64,
         max_iters: usize,
-    ) -> (Vec<f64>, usize, f64) {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<f64>, usize, f64)> {
         let n = rhs.len();
+        ensure_finite_f64("CHT energy right-hand side", rhs)?;
         let fine = &self.levels[0];
         let mut x = vec![t_init; n];
 
@@ -530,7 +563,17 @@ impl EnergyGmgHierarchy {
             .map(|(&b, &a)| b - a)
             .collect();
 
-        let r0_norm = dot64(&r, &r).sqrt().max(1e-30);
+        let r0_abs = dot64(&r, &r).sqrt();
+        if !r0_abs.is_finite() {
+            return Err(BlocksError::NonFiniteResult(format!(
+                "CHT energy initial residual is {r0_abs}"
+            )));
+        }
+        if r0_abs == 0.0 {
+            // The initial guess already satisfies the system (e.g. no heat input at all).
+            return Ok((x, 0, 0.0));
+        }
+        let r0_norm = r0_abs;
         let r_hat = r.clone();
         let mut p = vec![0.0f64; n];
         let mut v = vec![0.0f64; n];
@@ -544,8 +587,14 @@ impl EnergyGmgHierarchy {
         let mut rel_res = 1.0f64;
 
         for iter in 1..=max_iters {
+            check_cancelled(cancel, "CHT energy BiCGSTAB iteration")?;
             iters = iter;
             let rho = dot64(&r_hat, &r);
+            if !rho.is_finite() {
+                return Err(BlocksError::NonFiniteResult(format!(
+                    "CHT energy BiCGSTAB broke down at iteration {iter}: rho = {rho}"
+                )));
+            }
             if rho.abs() < 1e-35 {
                 break;
             }
@@ -566,6 +615,11 @@ impl EnergyGmgHierarchy {
             fine.apply(&y, &mut v);
 
             let rhat_v = dot64(&r_hat, &v);
+            if !rhat_v.is_finite() {
+                return Err(BlocksError::NonFiniteResult(format!(
+                    "CHT energy BiCGSTAB broke down at iteration {iter}: r_hat'v = {rhat_v}"
+                )));
+            }
             if rhat_v.abs() < 1e-35 {
                 break;
             }
@@ -579,7 +633,7 @@ impl EnergyGmgHierarchy {
                 });
 
             let s_norm = dot64(&s, &s).sqrt();
-            if s_norm / r0_norm <= rel_tol {
+            if is_converged(s_norm / r0_norm, rel_tol) {
                 x.par_iter_mut()
                     .zip(y.par_iter())
                     .for_each(|(xi, &yi)| *xi += alpha * yi);
@@ -590,10 +644,16 @@ impl EnergyGmgHierarchy {
             let z = self.v_cycle(grid, 0, &s);
             fine.apply(&z, &mut t);
             let tt = dot64(&t, &t);
+            if !tt.is_finite() {
+                return Err(BlocksError::NonFiniteResult(format!(
+                    "CHT energy BiCGSTAB broke down at iteration {iter}: t't = {tt}"
+                )));
+            }
             if tt < 1e-35 {
                 x.par_iter_mut()
                     .zip(y.par_iter())
                     .for_each(|(xi, &yi)| *xi += alpha * yi);
+                rel_res = s_norm / r0_norm;
                 break;
             }
             omega = dot64(&t, &s) / tt;
@@ -612,13 +672,19 @@ impl EnergyGmgHierarchy {
                 });
 
             rel_res = dot64(&r, &r).sqrt() / r0_norm;
+            if !rel_res.is_finite() {
+                return Err(BlocksError::NonFiniteResult(format!(
+                    "CHT energy residual became {rel_res} at iteration {iter}"
+                )));
+            }
             rho_old = rho;
-            if rel_res <= rel_tol || omega.abs() < 1e-30 {
+            if is_converged(rel_res, rel_tol) || omega.abs() < 1e-30 {
                 break;
             }
         }
+        ensure_finite_f64("CHT temperature solution", &x)?;
 
-        (x, iters, rel_res)
+        Ok((x, iters, rel_res))
     }
 }
 
@@ -685,14 +751,7 @@ fn prolong_add(coarse: &[f64], fine: &mut [f64], _n_bricks: usize, fine_dim: usi
 }
 
 #[inline]
-fn neighbor_cell(
-    grid: &BrickGrid,
-    dim: usize,
-    b: usize,
-    x: i32,
-    y: i32,
-    z: i32,
-) -> Option<usize> {
+fn neighbor_cell(grid: &BrickGrid, dim: usize, b: usize, x: i32, y: i32, z: i32) -> Option<usize> {
     let d = dim as i32;
     let (dx, nx) = if x < 0 {
         (0usize, (d - 1) as usize)

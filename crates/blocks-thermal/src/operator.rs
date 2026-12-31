@@ -30,6 +30,31 @@ pub struct ThermalSystemData {
     pub active_vol: Vec<f32>,
     /// Per-voxel absolute normal components packed for fast orientation-aware face conductance.
     pub abs_normal: Vec<[f32; 3]>,
+    /// Every piece of exact SDF boundary area and the active voxel that carries its boundary
+    /// conditions. Area belonging to a sliver cut cell (`vol_frac < V_MIN`, which has no unknown
+    /// of its own) is carried by its inward active neighbour instead of being dropped.
+    pub boundary_patches: Vec<BoundaryPatch>,
+    /// Boundary area [m²] of sliver cells that has no active neighbour at all and therefore
+    /// could not be carried by any unknown (isolated specks). `0.0` for well-resolved geometry.
+    pub orphaned_bc_area_m2: f64,
+    /// Boundary area [m²] that was redistributed from sliver cells to their inward neighbour.
+    pub redistributed_bc_area_m2: f64,
+}
+
+/// One piece of boundary surface attached to an active (unknown-carrying) voxel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoundaryPatch {
+    /// Active voxel slot whose equation receives this patch's boundary terms.
+    pub voxel: usize,
+    /// Exact cut-surface area [m²].
+    pub area_m2: f64,
+    /// Region tag of the surface (`0` = untagged).
+    pub region_id: u16,
+    /// Conduction distance [m] from the carrying voxel's solid centroid to the wall, used for
+    /// the cut-cell Dirichlet conductance `k * A / d_eff`.
+    pub d_eff_m: f64,
+    /// `true` when the area was donated by a sliver cell rather than owned by `voxel`.
+    pub redistributed: bool,
 }
 
 #[inline]
@@ -49,12 +74,7 @@ fn local_index(lx: usize, ly: usize, lz: usize) -> usize {
 /// - Normal boundary face (`v_i = v, theta_i = 1, v_j = 1`): returns `1 / (0.5 + 0.5*v)` (exact
 ///   centroid-to-centroid distance to the solid slice centroid at `0.5 * v * h` from the wall!).
 #[inline]
-pub fn face_conductance_factor(
-    vi: f32,
-    ni_abs_axis: f32,
-    vj: f32,
-    nj_abs_axis: f32,
-) -> f32 {
+pub fn face_conductance_factor(vi: f32, ni_abs_axis: f32, vj: f32, nj_abs_axis: f32) -> f32 {
     let ti = if vi < 0.999 { ni_abs_axis } else { 0.0 };
     let tj = if vj < 0.999 { nj_abs_axis } else { 0.0 };
 
@@ -87,11 +107,7 @@ pub fn face_conductance_factor(
 
 impl ThermalSystemData {
     /// Assemble per-voxel BC diagonals, RHS, and total diagonal in parallel across bricks.
-    pub fn build(
-        grid: &BrickGrid,
-        problem: &ThermalProblem,
-        prev_temp: Option<&[f32]>,
-    ) -> Self {
+    pub fn build(grid: &BrickGrid, problem: &ThermalProblem, prev_temp: Option<&[f32]>) -> Self {
         let total = grid.total_voxel_slots();
         let h = grid.voxel_size;
         let h3 = (h as f64).powi(3);
@@ -106,29 +122,26 @@ impl ThermalSystemData {
         let mut diag_bc = vec![0.0f32; total];
         let mut rhs = vec![0.0f32; total];
 
+        // Pass 1 (parallel): activity mask, cut normals, transient mass and volumetric sources.
+        let mut acc: Vec<(f64, f64)> = vec![(0.0, 0.0); total];
         active_vol
             .par_iter_mut()
             .zip(abs_normal.par_iter_mut())
-            .zip(diag_bc.par_iter_mut())
-            .zip(rhs.par_iter_mut())
+            .zip(acc.par_iter_mut())
             .enumerate()
-            .for_each(|(i, (((av, an), dbc), b))| {
+            .for_each(|(i, ((av, an), dr))| {
                 let v = grid.vol_frac[i];
                 if v < V_MIN {
                     return;
                 }
                 *av = v;
                 let fr = grid.flags_region[i];
-                let class = unpack_cell_class(fr);
-                let rid = unpack_region_id(fr);
-                if class == CELL_CUT_BOUNDARY {
+                if unpack_cell_class(fr) == CELL_CUT_BOUNDARY {
                     let n = unpack_oct_normal(grid.surf_normal_oct[i]);
                     *an = [n[0].abs(), n[1].abs(), n[2].abs()];
                 }
-
                 let mut d_acc = 0.0f64;
                 let mut r_acc = 0.0f64;
-
                 if let Some(m_dt) = dt_inv_mass {
                     let m = m_dt * v as f64;
                     d_acc += m;
@@ -136,44 +149,55 @@ impl ThermalSystemData {
                         r_acc += m * t_prev[i] as f64;
                     }
                 }
-
-                let area = grid.surf_area[i] as f64;
                 for bc in &problem.bcs {
-                    match *bc {
-                        ThermalBc::HeatGeneration { q_w_m3 } => {
-                            r_acc += q_w_m3 * (v as f64) * h3;
+                    if let ThermalBc::HeatGeneration { q_w_m3 } = *bc {
+                        r_acc += q_w_m3 * (v as f64) * h3;
+                    }
+                }
+                *dr = (d_acc, r_acc);
+            });
+
+        // Pass 2: attach every piece of boundary area to an unknown-carrying voxel.
+        let (boundary_patches, orphaned_bc_area_m2, redistributed_bc_area_m2) =
+            collect_boundary_patches(grid, &active_vol);
+
+        // Pass 3: surface boundary conditions, patch by patch.
+        for patch in &boundary_patches {
+            let (d_acc, r_acc) = &mut acc[patch.voxel];
+            for bc in &problem.bcs {
+                match *bc {
+                    ThermalBc::HeatGeneration { .. } => {}
+                    ThermalBc::Convection {
+                        region_id,
+                        h_w_m2k,
+                        t_inf_k,
+                    } => {
+                        if region_matches(region_id, patch.region_id) {
+                            let g = h_w_m2k * patch.area_m2;
+                            *d_acc += g;
+                            *r_acc += g * t_inf_k;
                         }
-                        ThermalBc::Convection {
-                            region_id,
-                            h_w_m2k,
-                            t_inf_k,
-                        } => {
-                            if area > 0.0 && region_matches(region_id, rid) {
-                                let g = h_w_m2k * area;
-                                d_acc += g;
-                                r_acc += g * t_inf_k;
-                            }
+                    }
+                    ThermalBc::HeatFlux { region_id, q_w_m2 } => {
+                        if region_matches(region_id, patch.region_id) {
+                            *r_acc += q_w_m2 * patch.area_m2;
                         }
-                        ThermalBc::HeatFlux { region_id, q_w_m2 } => {
-                            if area > 0.0 && region_matches(region_id, rid) {
-                                r_acc += q_w_m2 * area;
-                            }
-                        }
-                        ThermalBc::Temperature { region_id, temp_k } => {
-                            if area > 0.0 && region_matches(region_id, rid) {
-                                // Exact centroid-to-wall conduction distance d_eff = 0.5 * v_e * h
-                                let d_eff = (0.5 * (v as f64) * (h as f64)).max(0.05 * h as f64);
-                                let g_dir = k * area / d_eff;
-                                d_acc += g_dir;
-                                r_acc += g_dir * temp_k;
-                            }
+                    }
+                    ThermalBc::Temperature { region_id, temp_k } => {
+                        if region_matches(region_id, patch.region_id) {
+                            let g_dir = k * patch.area_m2 / patch.d_eff_m;
+                            *d_acc += g_dir;
+                            *r_acc += g_dir * temp_k;
                         }
                     }
                 }
-
-                *dbc = d_acc as f32;
-                *b = r_acc as f32;
-            });
+            }
+        }
+        for (i, &(d, r)) in acc.iter().enumerate() {
+            diag_bc[i] = d as f32;
+            rhs[i] = r as f32;
+        }
+        drop(acc);
 
         // Compute total diagonal A_ii in one brick pass (matches matrix-free operator exactly).
         let mut diag_total = vec![0.0f32; total];
@@ -213,7 +237,8 @@ impl ThermalSystemData {
                             for (ni, axis) in nbrs {
                                 let vn = tv[ni];
                                 if vn > 0.0 {
-                                    sum_g += face_conductance_factor(vc, nc[axis], vn, tn[ni][axis]);
+                                    sum_g +=
+                                        face_conductance_factor(vc, nc[axis], vn, tn[ni][axis]);
                                 }
                             }
                             dst[li] = sum_g * k_h + diag_bc[gi];
@@ -229,7 +254,19 @@ impl ThermalSystemData {
             diag_total,
             active_vol,
             abs_normal,
+            boundary_patches,
+            orphaned_bc_area_m2,
+            redistributed_bc_area_m2,
         }
+    }
+
+    /// Total boundary area [m²] carried by active voxels for `region` (`None` = whole surface).
+    pub fn carried_area_m2(&self, region: Option<u16>) -> f64 {
+        self.boundary_patches
+            .iter()
+            .filter(|p| region_matches(region, p.region_id))
+            .map(|p| p.area_m2)
+            .sum()
     }
 
     /// Matrix-free operator application `y = A * x` on CPU (Rayon parallel over bricks).
@@ -302,18 +339,113 @@ impl ThermalSystemData {
     ) {
         let mut au = vec![0.0f32; u_in.len()];
         self.apply_cpu(grid, u_in, &mut au);
-        u_out
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(i, dst)| {
-                let d = self.diag_total[i];
-                if d > 1e-20 {
-                    *dst = u_in[i] + omega * (rhs[i] - au[i]) / d;
-                } else {
-                    *dst = 0.0;
-                }
-            });
+        u_out.par_iter_mut().enumerate().for_each(|(i, dst)| {
+            let d = self.diag_total[i];
+            if d > 1e-20 {
+                *dst = u_in[i] + omega * (rhs[i] - au[i]) / d;
+            } else {
+                *dst = 0.0;
+            }
+        });
     }
+}
+
+/// Resolve the face neighbour of voxel slot `i` in direction `(dx, dy, dz)` across bricks.
+fn face_neighbor(grid: &BrickGrid, i: usize, dx: i32, dy: i32, dz: i32) -> Option<usize> {
+    let bid = i / BRICK_VOL;
+    let li = i % BRICK_VOL;
+    let wrap = |l: i32| -> (usize, usize) {
+        if l < 0 {
+            (0, (l + BRICK_DIM as i32) as usize)
+        } else if l >= BRICK_DIM as i32 {
+            (2, (l - BRICK_DIM as i32) as usize)
+        } else {
+            (1, l as usize)
+        }
+    };
+    let (bx, nx) = wrap((li % BRICK_DIM) as i32 + dx);
+    let (by, ny) = wrap(((li / BRICK_DIM) % BRICK_DIM) as i32 + dy);
+    let (bz, nz) = wrap((li / (BRICK_DIM * BRICK_DIM)) as i32 + dz);
+    let nb = grid.brick_adj[bid][bz * 9 + by * 3 + bx];
+    if nb == EMPTY_BRICK {
+        None
+    } else {
+        Some(nb as usize * BRICK_VOL + local_index(nx, ny, nz))
+    }
+}
+
+/// Attach every cut cell's exact boundary area to an active voxel (N-12).
+///
+/// An active cut cell (`vol_frac >= V_MIN`) carries its own area with `d_eff = 0.5 * v * h`.
+/// A sliver cut cell (`vol_frac < V_MIN`) has no unknown, so its area is carried by the active
+/// face neighbour lying furthest *inward* (along `-normal`); the conduction distance then spans
+/// the recipient's half-thickness plus the sliver itself. Returns
+/// `(patches, orphaned_area, redistributed_area)`.
+fn collect_boundary_patches(
+    grid: &BrickGrid,
+    active_vol: &[f32],
+) -> (Vec<BoundaryPatch>, f64, f64) {
+    let h = grid.voxel_size as f64;
+    let d_floor = 0.05 * h;
+    let mut patches = Vec::new();
+    let mut orphaned = 0.0f64;
+    let mut redistributed = 0.0f64;
+    const DIRS: [(i32, i32, i32); 6] = [
+        (-1, 0, 0),
+        (1, 0, 0),
+        (0, -1, 0),
+        (0, 1, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+    ];
+
+    for i in 0..grid.total_voxel_slots() {
+        let area = grid.surf_area[i] as f64;
+        if area.is_nan() || area <= 0.0 {
+            continue;
+        }
+        let region_id = unpack_region_id(grid.flags_region[i]);
+        let v = grid.vol_frac[i] as f64;
+        if active_vol[i] > 0.0 {
+            patches.push(BoundaryPatch {
+                voxel: i,
+                area_m2: area,
+                region_id,
+                d_eff_m: (0.5 * v * h).max(d_floor),
+                redistributed: false,
+            });
+            continue;
+        }
+        // Sliver cell: find the active face neighbour most aligned with the inward direction.
+        let n = unpack_oct_normal(grid.surf_normal_oct[i]);
+        let mut best: Option<(f32, usize)> = None;
+        for (dx, dy, dz) in DIRS {
+            let Some(j) = face_neighbor(grid, i, dx, dy, dz) else {
+                continue;
+            };
+            if active_vol[j] <= 0.0 {
+                continue;
+            }
+            let inward = -(n[0] * dx as f32 + n[1] * dy as f32 + n[2] * dz as f32);
+            if best.is_none_or(|(b, _)| inward > b) {
+                best = Some((inward, j));
+            }
+        }
+        match best {
+            Some((_, j)) => {
+                redistributed += area;
+                patches.push(BoundaryPatch {
+                    voxel: j,
+                    area_m2: area,
+                    region_id,
+                    d_eff_m: ((0.5 * active_vol[j] as f64 + v.max(0.0)) * h).max(d_floor),
+                    redistributed: true,
+                });
+            }
+            None => orphaned += area,
+        }
+    }
+    (patches, orphaned, redistributed)
 }
 
 #[inline]

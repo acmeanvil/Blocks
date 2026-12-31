@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use blocks_core::{ConfidenceReport, FeatureRegion, Hotspot, Physics};
+use blocks_core::{ConfidenceReport, FeatureRegion, Hotspot, InterpretedFeature, Physics};
 use blocks_puzzle::{EstimateScalars, SprintMeshPayload};
 use serde::{Deserialize, Serialize};
 
@@ -13,12 +13,15 @@ pub struct RhaiFeatureSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_ref: Option<String>,
-    /// Rhai SDF expression (in same coordinate units as the parent script) where `|phi| < h` tags the region.
+    /// Rhai SDF expression (in the same coordinate units as the parent script). A boundary voxel
+    /// within 0.75 voxel of its zero level, on a surface facing the same way, takes the region.
     pub script: String,
 }
 
 /// Unified geometry input supporting both implicit SDFs (Clay/Fidget) and explicit meshes
-/// (Sprint `face_pick_id`, STL, 3MF, Puzzle ADR 0101 Design Packages, and built-in primitives).
+/// (Sprint `face_pick_id`, STL, 3MF, ADR 0101 design-package folders, and built-in primitives).
+/// The `kind` tags and what regions each source carries are listed by
+/// `blocks_core::capabilities().geometry_sources`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GeometrySourceSpec {
@@ -99,7 +102,8 @@ pub struct SolveOptions {
     /// Override `StudySpec.settings.voxel_size_m` for this run.
     #[serde(default)]
     pub voxel_size_m: Option<f32>,
-    /// Number of lowest natural frequencies to compute after a structural solve (`0` = skip modal).
+    /// Number of lowest natural frequencies to compute after a structural solve (`0` = skip modal,
+    /// at most `blocks_solid::MAX_MODAL_MODES` = 12; larger requests are rejected).
     #[serde(default)]
     pub modal_modes: usize,
     /// Optional LBM step cap override for fluid/CHT solves.
@@ -132,6 +136,23 @@ pub struct SolveSummary {
     pub estimates: EstimateScalars,
     pub hotspots: Vec<Hotspot>,
     pub confidence: ConfidenceReport,
+    /// Fluid/CHT: simulated over physical kinematic viscosity (`1.0` = physical viscosity;
+    /// above `1.5` the confidence report carries an `artificial_viscosity` warning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluid_viscosity_ratio: Option<f64>,
+    /// Fluid/CHT: Reynolds number of the physical fluid on the body's cross-stream extent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluid_physical_reynolds: Option<f64>,
+    /// Fluid/CHT: Reynolds number actually simulated (with the effective viscosity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluid_effective_reynolds: Option<f64>,
+    /// Structural with `modal_modes > 0`: whether the modal subspace iteration converged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_converged: Option<bool>,
+    /// Every boundary condition and load as it was applied: each value with its SI unit, each
+    /// target with what it resolved to and the surface area [m^2] it covers on the solved grid.
+    #[serde(default)]
+    pub interpreted_features: Vec<InterpretedFeature>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

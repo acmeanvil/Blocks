@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use blocks_core::Result;
-use blocks_gpu::WgpuBackend;
+use blocks_gpu::{GpuBufferPlan, WgpuBackend};
 use blocks_grid::BrickGrid;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -39,7 +39,29 @@ pub struct ThermalGpuOperator<'a> {
 }
 
 impl<'a> ThermalGpuOperator<'a> {
-    pub fn new(gpu: &'a WgpuBackend, grid: &BrickGrid, sys: &ThermalSystemData) -> Self {
+    /// What the operator needs from the device for `grid`.
+    pub fn plan(grid: &BrickGrid) -> GpuBufferPlan {
+        let slots = grid.total_voxel_slots() as u64;
+        let normals = slots * 16;
+        let adjacency = grid.num_bricks() as u64 * 27 * 4;
+        GpuBufferPlan {
+            what: "thermal GPU operator",
+            largest_buffer_bytes: normals.max(adjacency),
+            total_bytes: normals + adjacency + 4 * slots * 4,
+            workgroups: grid.num_bricks() as u64,
+            storage_buffers: 6,
+        }
+    }
+
+    /// Create the operator. The buffer sizes are checked against the device limits first and
+    /// creation runs inside error scopes, so a grid that does not fit returns
+    /// `BlocksError::GpuUnavailable` (the caller falls back to the CPU) instead of panicking.
+    pub fn new(gpu: &'a WgpuBackend, grid: &BrickGrid, sys: &ThermalSystemData) -> Result<Self> {
+        gpu.check_plan(&Self::plan(grid))?;
+        gpu.guarded("thermal GPU operator", || Self::build(gpu, grid, sys))
+    }
+
+    fn build(gpu: &'a WgpuBackend, grid: &BrickGrid, sys: &ThermalSystemData) -> Self {
         let device = gpu.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("thermal_ops.wgsl"),
@@ -111,13 +133,34 @@ impl<'a> ThermalGpuOperator<'a> {
             label: Some("thermal_bg"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: adj_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: vol_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: norm_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: dbc_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: x_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: y_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: adj_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vol_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: norm_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: dbc_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: x_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: y_buf.as_entire_binding(),
+                },
             ],
         });
 

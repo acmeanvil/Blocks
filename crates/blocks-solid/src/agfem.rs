@@ -13,21 +13,21 @@
 //!   how tiny `v_e` is, and is preconditioned directly by our existing 4-level `C3D8I` GMG V-cycle!
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use blocks_core::{
-    ConfidenceGrade, ConfidenceReport, EstimatedUncertainty, FlagSeverity,
-    GeometryResolutionReport, PhysicsFlag, ReadyForPuzzle, Result, unpack_oct_normal,
+    BlocksError, Result, check_cancelled, ensure_finite_f32, ensure_finite_f64, is_converged,
 };
 use blocks_geometry::GeometrySource;
-use blocks_grid::{
-    BRICK_DIM, BRICK_VOL, BrickGrid, CELL_CUT_BOUNDARY, unpack_cell_class, unpack_region_id,
-};
+use blocks_grid::{BRICK_DIM, BRICK_VOL, BrickGrid};
 use rayon::prelude::*;
 
 use crate::element::{C3d8iReferenceElement, NODE_COORDS};
-use crate::gmg::{SOLID_V_MIN, SolidHierarchy, StructuralResult};
-use crate::model::{StructuralBc, StructuralProblem};
+use crate::gmg::{
+    SOLID_V_MIN, SolidHierarchy, StructuralEvidence, StructuralResult, ensure_finite_stresses,
+};
+use crate::model::StructuralProblem;
 use crate::stress::StressRecovery;
 
 /// Minimum cut-cell volume fraction included in AgFEM exact-volume integration.
@@ -81,12 +81,26 @@ impl AgfemStructuralSolver {
         sbm_source: Option<&dyn GeometrySource>,
         sbm_passes: usize,
     ) -> Result<(StructuralResult, AgfemStats)> {
+        Self::solve_cancellable(grid, problem, sbm_source, sbm_passes, None)
+    }
+
+    /// [`Self::solve`] with cooperative cancellation, polled every PCG iteration of every pass.
+    pub fn solve_cancellable(
+        grid: &BrickGrid,
+        problem: &StructuralProblem,
+        sbm_source: Option<&dyn GeometrySource>,
+        sbm_passes: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(StructuralResult, AgfemStats)> {
         let t0 = Instant::now();
+        problem.validate()?;
+        check_cancelled(cancel, "before AgFEM assembly")?;
 
         // 1. Build V1 SolidHierarchy on the well-posed root mesh (v >= 0.5).
         //    Its Level-0 nodes ARE the exact free root DOFs of AgFEM, so `hier.v_cycle(0, r)`
         //    preconditions K_agfem out of the box!
         let hier = SolidHierarchy::build(grid, problem)?;
+        hier.ensure_well_posed(grid, problem, true)?;
         let root_level = &hier.levels[0];
         let n_free_nodes = root_level.num_nodes;
         let n_free_dofs = n_free_nodes * 3;
@@ -373,7 +387,9 @@ impl AgfemStructuralSolver {
 
         let mut u_free = vec![0.0f64; n_free_dofs];
         let mut total_iters = 0usize;
-        let mut last_rel_res = 0.0f64;
+        // Worst relative residual over all passes: every SBM pass must itself converge, a later
+        // converged pass does not excuse an earlier one that stalled.
+        let mut worst_rel_res = 0.0f64;
 
         // Recompute base RHS without Dirichlet lifting so SBM can shift u_dir cleanly per pass.
         // For pass 0, u_dir is already lifted into base_rhs; on SBM passes > 0 we add `-K * delta_u_dir`.
@@ -407,9 +423,10 @@ impl AgfemStructuralSolver {
                 &root_level.constrained,
                 problem.relative_tolerance,
                 problem.max_iterations,
-            );
+                cancel,
+            )?;
             total_iters += iters;
-            last_rel_res = rel_res;
+            worst_rel_res = worst_rel_res.max(rel_res);
 
             // SBM defect correction: update surrogate Dirichlet displacements
             // u_surr = u_exact - (grad u) · d
@@ -481,11 +498,10 @@ impl AgfemStructuralSolver {
 
         let max_disp = u_final
             .par_chunks_exact(3)
-            .map(|c| {
-                ((c[0] as f64).powi(2) + (c[1] as f64).powi(2) + (c[2] as f64).powi(2)).sqrt()
-            })
+            .map(|c| ((c[0] as f64).powi(2) + (c[1] as f64).powi(2) + (c[2] as f64).powi(2)).sqrt())
             .reduce(|| 0.0f64, f64::max);
 
+        ensure_finite_f32("AgFEM displacement field", &u_final)?;
         let (element_stresses, peak_vm_pa, hotspots) = StressRecovery::recover(
             grid,
             root_level,
@@ -493,66 +509,28 @@ impl AgfemStructuralSolver {
             &u_final,
             problem.top_k_hotspots,
         );
+        ensure_finite_stresses(&element_stresses)?;
 
-        let min_safety_factor = problem
-            .yield_strength_pa
-            .filter(|_| peak_vm_pa > 1.0)
-            .map(|y| y / peak_vm_pa);
-
-        let mut flags = Vec::new();
-        if let Some(fos) = min_safety_factor
-            && fos < 1.0
-        {
-            flags.push(PhysicsFlag {
-                code: "yield_exceeded".into(),
-                severity: FlagSeverity::Error,
-                message: format!(
-                    "Peak AgFEM von Mises ({:.1} MPa) exceeds yield strength (FoS = {fos:.2}).",
-                    peak_vm_pa * 1e-6
-                ),
-            });
+        let coarse_fallback = hier.coarse_fallback_flag();
+        let coarse_solver_fallback = coarse_fallback.is_some();
+        let (confidence, converged, min_safety_factor) = StructuralEvidence {
+            grid,
+            problem,
+            active_elements: root_elem_count + agg_elem_count,
+            max_disp,
+            peak_vm_pa,
+            iterations: total_iters,
+            relative_residual: worst_rel_res,
+            tolerance: problem.relative_tolerance,
+            coarse_fallback,
+            solver_label: if sbm_node_shifts.is_empty() {
+                "AgFEM PCG"
+            } else {
+                "AgFEM+SBM PCG"
+            },
         }
-        let _ = (
-            StructuralBc::Fixed { region_id: 0 },
-            unpack_oct_normal,
-            CELL_CUT_BOUNDARY,
-            unpack_cell_class,
-            unpack_region_id,
-        );
-
-        let grade = if flags.iter().any(|f| f.severity == FlagSeverity::Error) {
-            ConfidenceGrade::LowConfidenceEscalate
-        } else {
-            ConfidenceGrade::BallparkReliable
-        };
-
+        .into_report()?;
         let solve_time_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let confidence = ConfidenceReport {
-            overall_grade: grade,
-            estimated_uncertainty: EstimatedUncertainty {
-                primary_field_pct: Some(4.0),
-                peak_gradient_pct: Some(10.0),
-                method: if sbm_node_shifts.is_empty() {
-                    "agfem_v2_exact_volume".into()
-                } else {
-                    "agfem_sbm_v2".into()
-                },
-            },
-            geometry_resolution: GeometryResolutionReport {
-                voxel_size_m: grid.voxel_size,
-                active_bricks: grid.stats.active_bricks,
-                active_voxels: root_elem_count + agg_elem_count,
-                cut_voxels: grid.stats.cut_boundary_voxels,
-                min_wall_voxels: None,
-                underresolved_regions: vec![],
-            },
-            physics_flags: flags,
-            omitted_physics: vec![],
-            ready_for_puzzle: ReadyForPuzzle {
-                recommended: min_safety_factor.is_some_and(|f| f < 1.5),
-                reason: "V2 AgFEM cut-cell solution complete.".into(),
-            },
-        };
 
         let result = StructuralResult {
             nodal_displacement_m: u_final,
@@ -563,7 +541,11 @@ impl AgfemStructuralSolver {
             min_safety_factor,
             hotspots,
             iterations: total_iters,
-            relative_residual: last_rel_res,
+            relative_residual: worst_rel_res,
+            converged,
+            // AgFEM always starts from zero; it never consumes a warm guess.
+            warm_start_used: false,
+            coarse_solver_fallback,
             solve_time_ms,
             confidence,
         };
@@ -584,6 +566,7 @@ impl AgfemStructuralSolver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_agfem_pcg<F>(
     hier: &SolidHierarchy,
     apply_agfem: &F,
@@ -592,11 +575,13 @@ fn solve_agfem_pcg<F>(
     constrained: &[bool],
     rel_tol: f64,
     max_iters: usize,
-) -> (usize, f64)
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, f64)>
 where
     F: Fn(&[f64], &mut [f64]),
 {
     let n = rhs.len();
+    ensure_finite_f64("AgFEM right-hand side", rhs)?;
     let dot = |a: &[f64], b: &[f64]| -> f64 {
         a.par_chunks(1024)
             .zip(b.par_chunks(1024))
@@ -614,8 +599,8 @@ where
         .collect();
     let b_norm = dot(rhs, rhs).sqrt().max(1e-30);
     let mut rel_res = dot(&r, &r).sqrt() / b_norm;
-    if rel_res <= rel_tol {
-        return (0, rel_res);
+    if is_converged(rel_res, rel_tol) {
+        return Ok((0, rel_res));
     }
 
     let r32: Vec<f32> = r.iter().map(|&v| v as f32).collect();
@@ -631,9 +616,15 @@ where
     let mut iters = 0usize;
 
     for iter in 1..=max_iters {
+        check_cancelled(cancel, "AgFEM PCG iteration")?;
         iters = iter;
         apply_agfem(&p, &mut ap);
         let pap = dot(&p, &ap);
+        if !pap.is_finite() || !rz.is_finite() {
+            return Err(BlocksError::NonFiniteResult(format!(
+                "AgFEM PCG broke down at iteration {iter}: p'Ap = {pap}, r'z = {rz}"
+            )));
+        }
         if pap <= 1e-35 {
             break;
         }
@@ -645,7 +636,12 @@ where
             .zip(ap.par_iter())
             .for_each(|(ri, &api)| *ri -= alpha * api);
         rel_res = dot(&r, &r).sqrt() / b_norm;
-        if rel_res <= rel_tol {
+        if !rel_res.is_finite() {
+            return Err(BlocksError::NonFiniteResult(format!(
+                "AgFEM PCG residual became {rel_res} at iteration {iter}"
+            )));
+        }
+        if is_converged(rel_res, rel_tol) {
             break;
         }
         let r32: Vec<f32> = r.iter().map(|&v| v as f32).collect();
@@ -661,13 +657,14 @@ where
             .for_each(|(pi, &zi)| *pi = zi + beta * *pi);
         rz = rz_new;
     }
-
-    (iters, rel_res)
+    ensure_finite_f64("AgFEM displacement solution", x)?;
+    Ok((iters, rel_res))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::StructuralBc;
     use blocks_core::Material;
     use blocks_geometry::MeshSource;
     use blocks_grid::DomainMode;
@@ -757,11 +754,17 @@ mod tests {
             v2.iterations,
             v2.solve_time_ms,
         );
-        assert!(stats.aggregated_elements > 0, "expected real cut cells aggregated");
+        assert!(
+            stats.aggregated_elements > 0,
+            "expected real cut cells aggregated"
+        );
         assert!(
             err_v2 < err_v1,
             "V2 AgFEM ({err_v2:.1}%) should beat V1 binary ({err_v1:.1}%) on non-integer cut-cell beams"
         );
-        assert!(err_v2 < 20.0, "AgFEM+SBM cantilever error {err_v2:.2}% exceeded 20%");
+        assert!(
+            err_v2 < 20.0,
+            "AgFEM+SBM cantilever error {err_v2:.2}% exceeded 20%"
+        );
     }
 }

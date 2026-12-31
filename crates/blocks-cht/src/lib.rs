@@ -11,5 +11,8 @@ pub mod energy;
 pub mod model;
 pub mod solver;
 
+#[cfg(test)]
+mod robustness_tests;
+
 pub use model::{ChtProblem, ChtThermalBc};
 pub use solver::{ChtResult, ChtSolver};
